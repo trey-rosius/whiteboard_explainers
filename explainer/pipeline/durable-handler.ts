@@ -31,11 +31,13 @@ import { GetSecretValueCommand, SecretsManagerClient } from '@aws-sdk/client-sec
 import { ApiNamespaceClient } from '@aws-blocks/blocks/client';
 import { getRenderProgress, presignUrl, renderMediaOnLambda, renderStillOnLambda, type AwsRegion } from '@remotion/lambda-client';
 import { validate } from '../engine/validate';
-import { autofixLayout, autofixText } from '../engine/autofix';
-import { alignTranscript, cutWav, findRestarts, keptSegments, parseNarration, pcm16Wav, readPcm16, wavDuration, type TranscriptWord } from '../engine/narration';
+import { autofixLayout, autofixSteps, autofixText } from '../engine/autofix';
+import { alignTranscript, CLEANUP_UNAVAILABLE, cutWav, findRestarts, keptSegments, parseNarration, pcm16Wav, readPcm16, wavDuration, type TranscriptWord } from '../engine/narration';
 import { CONTENT, PRESENTER } from '../engine/layout';
 import { isCaptionStyle, type CaptionChoice } from '../engine/caption-list';
-import { MPEGDecoder } from 'mpg123-decoder';
+import { writePostCaptions } from './publish-captions';
+import { denoise, transcribe } from './take-cleanup';
+import { audienceNote, isLevel, LEVEL_META, type Level } from '../engine/levels';
 import type { SceneTiming } from '../engine/compile';
 import type { Issue, RenderPlan } from '../engine/plan';
 import { VideoSpec } from '../engine/schema';
@@ -55,7 +57,7 @@ import STORY_EXAMPLE from '../examples/story-short.json';
 import MIXED_EXAMPLE from '../examples/mixed-short.json';
 import BREAK_FIX_EXAMPLE from '../examples/break-fix-short.json';
 import { FACT_CHECK_SYSTEM, NUMBER_AUDIT, asList, auditProblems, shownOnScreen } from './fact-check';
-import { PLAIN_AUDIT, PLAIN_CHECK_SYSTEM, PLAIN_REWRITE, PLAIN_REWRITE_FROM, plainProblems } from './plain-check';
+import { PLAIN_AUDIT, PLAIN_CHECK_SYSTEM, PLAIN_REWRITE, PLAIN_REWRITE_FROM, plainProblems, plainRewriteFor } from './plain-check';
 
 export interface PipelineInput {
   topic: string;
@@ -66,6 +68,8 @@ export interface PipelineInput {
   theme?: ThemeChoice;
   /** A caption style, or 'auto'/absent to pick one that reads well on the background. */
   captions?: CaptionChoice;
+  /** Who the video is for; absent means beginner. */
+  level?: Level;
   /** Looks used by recent videos, so Auto mode keeps the channel varied. */
   recentThemes?: string[];
   minutes?: number;
@@ -135,66 +139,6 @@ const SYSTEM = [
 ].join('');
 
 // ─── Human narration helpers ─────────────────────────────────────────────────────
-
-/**
- * Removes background noise from a recorded take (ElevenLabs voice isolator) and returns it as the same kind of WAV:
- * same sample rate, same number of samples, so timings and cuts work exactly as on the original.
- */
-async function isolateVoice(wav: Uint8Array): Promise<Uint8Array> {
-  const { rate, samples } = readPcm16(wav);
-  // The isolator refuses audio under 4.6 s: pad short takes with silence, then drop the padding again.
-  const minSamples = Math.ceil(rate * 5);
-  const input = samples.length >= minSamples ? wav : pcm16Wav(Int16Array.from({ length: minSamples }, (_, i) => samples[i] ?? 0), rate);
-  let last: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const form = new FormData();
-      form.append('audio', new Blob([Buffer.from(input)], { type: 'audio/wav' }), 'take.wav');
-      const res = await fetch('https://api.elevenlabs.io/v1/audio-isolation', { method: 'POST', headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY! }, body: form, signal: AbortSignal.timeout(120_000) });
-      if (!res.ok) throw new Error(`Noise removal ${res.status}: ${(await res.text()).slice(0, 160)}`);
-      const decoder = new MPEGDecoder();
-      await decoder.ready;
-      const decoded = decoder.decode(new Uint8Array(await res.arrayBuffer()));
-      decoder.free();
-      if (decoded.sampleRate !== rate || !decoded.channelData[0]?.length) throw new Error(`Noise removal returned ${decoded.sampleRate} Hz audio, expected ${rate} Hz`);
-      const clean = decoded.channelData[0];
-      const out = new Int16Array(samples.length);
-      for (let i = 0; i < out.length && i < clean.length; i++) out[i] = Math.max(-32768, Math.min(32767, Math.round(clean[i] * 32767)));
-      return pcm16Wav(out, rate);
-    } catch (e) {
-      last = e;
-      await new Promise((r) => setTimeout(r, 1500));
-    }
-  }
-  throw last;
-}
-
-async function transcribe(audio: Uint8Array): Promise<TranscriptWord[]> {
-  let last: unknown;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      const form = new FormData();
-      form.append('model_id', 'scribe_v2');
-      form.append('language_code', 'en');
-      form.append('timestamps_granularity', 'word');
-      form.append('tag_audio_events', 'false');
-      form.append('file', new Blob([Buffer.from(audio)], { type: 'audio/wav' }), 'take.wav');
-      const res = await fetch('https://api.elevenlabs.io/v1/speech-to-text', { method: 'POST', headers: { 'xi-api-key': process.env.ELEVENLABS_API_KEY! }, body: form, signal: AbortSignal.timeout(120_000) });
-      if (!res.ok) {
-        const err: any = new Error(`Speech-to-text ${res.status}: ${(await res.text()).slice(0, 160)}`);
-        if (res.status >= 400 && res.status < 500 && res.status !== 429) { err.fatal = true; }
-        throw err;
-      }
-      const j: any = await res.json();
-      return (j.words ?? []).filter((w: any) => w.type === 'word').map((w: any) => ({ text: w.text, start: w.start, end: w.end }));
-    } catch (e: any) {
-      last = e;
-      if (e?.fatal) break;
-      await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
-    }
-  }
-  throw last;
-}
 
 // ─── Failure classification ──────────────────────────────────────────────────────
 
@@ -275,7 +219,8 @@ type Emit = ReturnType<typeof makeEmitter>;
 function presenterNote(format: '16:9' | '9:16') {
   const c = CONTENT[format], z = PRESENTER[format].clear;
   const gx = Math.floor(((z.x - c.x) / (c.w / c.cols)) * 4) / 4, gy = Math.floor(((z.y - c.y) / (c.h / c.rows)) * 4) / 4;
-  return `The narrator's face is shown in a circle in the bottom-right corner of every scene. Nothing may reach into that corner: no element's box may extend both right of x ${gx} and below y ${gy}. Keep diagrams centred in the rest of the board.`;
+  const wide = format === '9:16' ? ` On this vertical board that means: a wide element (text statement or headline, list, table, code, chat, bars, note, a chip over 12 characters) sits at y ≤ ${Math.floor((gy - 1) * 4) / 4}; anything lower stays at x ≤ ${Math.floor((gx - 1.75) * 4) / 4}; every \`move\` target of a chip obeys the same limits, so run chips down a line at x ≤ 3.5.` : '';
+  return `The narrator's face is shown in a circle in the bottom-right corner of every scene. Nothing may reach into that corner: no element's box may extend both right of x ${gx} and below y ${gy}, at any moment, including after a \`move\`.${wide} Keep diagrams centred in the rest of the board.`;
 }
 
 async function askForSpec(messages: Message[]): Promise<unknown> {
@@ -319,14 +264,19 @@ const onlyDuration = (errors: Issue[]) => errors.length > 0 && errors.every((e) 
 // LATE_START is advisory: models rarely fix it and it is not worth a repair round (cost + latency).
 const REPAIR_WARNINGS = ['ARROW_CRAMPED', 'DEAD_AIR', 'SLOW_PACING', 'ARROW_THROUGH', 'CLUTTER', 'SPOKEN_LIST_UNSEEN', 'SPARSE_LAYOUT', 'OFF_CENTER', 'DURATION', 'MARKER_CROWDED', 'TITLE_LONG', 'NOTE_CROWDED', 'LONG_BOARD', 'TEXT_ALONE', 'TOO_MUCH_TEXT', 'TEXT_CUT', 'CHIP_STILL', 'TICK_EARLY', 'LATE_START', 'TOO_MANY_STAMPS'];
 
-/** Deterministic auto-layout before every check; saves a new revision when it moved something. */
+/**
+ * Deterministic repairs before every check; saves a new revision when something changed. Text, then steps (a missing `show`,
+ * a dangling arrow, a beat in dead air), then layout: none of them changes a spoken word, so recorded voice stays valid.
+ */
 async function autoLayout(specKey: string, timings: Record<string, SceneTiming>, save: (s: unknown) => Promise<string>, emit: Emit) {
   const opts = { timings, resolveIcon };
   const text = autofixText(await getJson(specKey), opts);
   if (text.changes.length) await emit('validating', `Auto-fit shortened ${text.changes.length} label(s): ${text.changes.slice(0, 2).map((c) => c.split(': ').slice(1).join(': ')).join('; ')}${text.changes.length > 2 ? '…' : ''}`);
-  const fixed = autofixLayout(text.spec, opts);
-  if (fixed.changes.length) await emit('validating', `Auto-layout moved ${fixed.changes.length} element(s): ${fixed.changes.slice(0, 3).map((c) => c.split(': ')[1]).join('; ')}${fixed.changes.length > 3 ? '…' : ''}`);
-  if (!text.changes.length && !fixed.changes.length) return specKey;
+  const steps = autofixSteps(text.spec, opts);
+  if (steps.changes.length) await emit('validating', `Auto-fix mended ${steps.changes.length} step(s): ${steps.changes.slice(0, 2).map((c) => c.split(': ').slice(1).join(': ')).join('; ')}${steps.changes.length > 2 ? '…' : ''}`);
+  const fixed = autofixLayout(steps.spec, opts);
+  if (fixed.changes.length) await emit('validating', `Auto-layout moved ${fixed.changes.length} element(s): ${fixed.changes.slice(0, 3).map((c) => c.split(': ').slice(1).join(': ')).join('; ')}${fixed.changes.length > 3 ? '…' : ''}`);
+  if (!text.changes.length && !steps.changes.length && !fixed.changes.length) return specKey;
   return save(fixed.spec);
 }
 
@@ -361,6 +311,9 @@ type Ctx = Parameters<Parameters<typeof withDurableExecution>[0]>[1];
 async function run(input: PipelineInput, context: Ctx, ep: string, prefix: string, emit: Emit) {
   const format = input.format ?? '16:9';
   const targetSeconds = Math.round((input.minutes ?? (format === '9:16' ? 1 : 2)) * 60);
+  const level: Level = isLevel(input.level) ? input.level : 'beginner';
+  // Beginner is the default the prompts already assume; other levels travel with the notes so research and the reader see them too.
+  const notesWithLevel = (notes?: string) => level === 'beginner' ? notes : [notes, audienceNote(level)].filter(Boolean).join('\n\n');
   let rev = 0;
 
   /** The pipeline, not the model, owns these fields — re-applied to every revision. */
@@ -426,8 +379,11 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
     const policy = voiced
       ? 'The spoken words are final and must not change by a single word, because they are already recorded. Any step you add needs a cue that exists: either insert a new {cue} marker between existing words of the narration, or use an existing cue with an offset such as "at": "existing-cue+2.5". Keep everything else that is not mentioned unchanged (ids, wording, cues).'
       : 'Nothing has been recorded yet: rewrite, shorten or lengthen narration freely where the issues require it (keep scene ids, and keep every {cue} that steps refer to). Keep everything else unchanged.';
+    const layoutHint = /OUT_OF_BOUNDS|OVERLAP/.test(feedback)
+      ? `\nLayout errors: do not nudge positions by a quarter cell, that is what the auto-layout already tried. Change the arrangement: fewer things on screen at once (hide what the narration has finished with, in the same step that brings in the next thing), a wide element on its own row, a second column instead of a fourth row, a chip path that stays beside its stages${format === '9:16' ? ', and nothing wide below y 7 on this vertical board' : ''}.`
+      : '';
     const fixed = await askForSpec([
-      { role: 'user', content: [{ text: `Here is the current spec:\n\`\`\`json\n${JSON.stringify(spec)}\n\`\`\`\n\nFix ALL of the following. ${policy}\n\n${feedback}` }] },
+      { role: 'user', content: [{ text: `Here is the current spec:\n\`\`\`json\n${JSON.stringify(spec)}\n\`\`\`\n\nFix ALL of the following. ${policy}${layoutHint}\n\n${feedback}` }] },
     ]);
     const key = await saveSpec(fixed);
     await emit('validating', `Claude revised the storyboard (${label})`);
@@ -480,7 +436,7 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
     await emit('researching', process.env.TAVILY_API_KEY ? 'Research agent is searching the web' : 'Research agent is searching (no Tavily key — free sources only)');
     let r: Research;
     try {
-      r = await runResearch(input.topic, input.brief, {
+      r = await runResearch(input.topic, notesWithLevel(input.brief), {
         bedrock, model: MODEL, tavilyKey: process.env.TAVILY_API_KEY,
         emit: (detail) => emit('researching', detail),
       });
@@ -524,9 +480,9 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
         `Use "id": "${ep}" and "targetSeconds": ${targetSeconds}.`,
         input.narration === 'self' ? presenterNote(format) : '',
         'The first scene is a title scene showing the video title, at most 44 characters. Its narration opens by saying that exact title, then gives a one-line hook of at most 12 words (a longer one is removed). For example, title "What Happens When You Message an AI Chatbot", narration "What happens when you message an AI chatbot? You hit send. Let\'s follow your message." "Let\'s look at <title>" is also fine.',
-        'Write for someone who has never heard of this topic (rule 16, unless the notes name another audience). The research brief is written for specialists: take the facts from it, never its wording. It is a pantry, not a checklist: use only what serves the one idea this video teaches. If it has a REAL STORY, open with it (rule 34) and test each part of the solution on one everyday example (rule 35).',
+        `${audienceNote(input.level)}${isLevel(input.level) && input.level !== 'beginner' ? ' This replaces the beginner audience in rule 16.' : ' (Unless the notes name another audience.)'} The research brief is written for specialists: take the facts from it, never its wording. It is a pantry, not a checklist: use only what serves the one idea this video teaches. If it has a REAL STORY, open with it (rule 34) and test each part of the solution on one everyday example (rule 35).`,
         'First think through the teaching plan (arc beats), then write narration with cues, then boards. Diagrams must be large and centred: fill 60–85% of the board. The picture must illustrate the narration: draw each thing named, especially spoken lists item by item on their own cues, and hide what is finished so the screen is never crowded. Follow every rule in the skill.',
-        'For every moment, choose the visual by what the sentence means (rule 22): diagrams and arrows, a moving chip, lists, big text, bars, tables, code and real icons. Do not default to any one of them. Keep a picture while its idea carries on (rule 23). Before writing a step, sketch the main picture on the grid so later parts have room. The short examples show different approaches, and examples/break-fix-short.json shows work, break, fix (rule 29): learn how they choose, and never copy their topic, wording or numbers.',
+        'For every moment, choose the visual by what the sentence means (rule 22): diagrams and arrows, a moving chip, lists, big text, bars, tables, code and real icons. Do not default to any one of them. Keep a picture while its idea carries on (rule 23): for a system or a bug, build one world in the first board and keep it with `continue`, adding to it, dimming what is not being talked about and focusing into the part that is; give it a named character and realistic mock data (visual grammar §5). Before writing a step, sketch the main picture on the grid so later parts have room: on 9:16 a wide element takes a whole row, a column holds 3 icons, and every `move` target is a position with the same limits as `at` (rules 15 and 26). The short examples show different approaches, and examples/break-fix-short.json shows work, break, fix (rule 29): learn how they choose, and never copy their topic, wording or numbers.',
       ].filter(Boolean).join('\n') }],
     }]);
     const key = await saveSpec(spec);
@@ -540,11 +496,11 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
       try {
         const spec: any = await getJson(specKey);
         const script = (spec.scenes ?? []).map((sc: any) => `Scene "${sc.id}": SAYS: ${sc.narration ? parseNarration(sc.narration, spec.pronounce).spokenText : ''}\n  SHOWS: ${shownOnScreen(sc)}`).join('\n');
-        await emit('validating', 'Reading the script as a complete beginner');
+        await emit('validating', `Reading the script as ${level === 'beginner' ? 'a complete beginner' : `an ${LEVEL_META[level].name.toLowerCase()} learner`}`);
         const res = await bedrock.send(new ConverseCommand({
           modelId: MODEL,
           system: [{ text: PLAIN_CHECK_SYSTEM }],
-          messages: [{ role: 'user', content: [{ text: `Topic (data): ${input.topic}\n${input.brief ? `Notes from the creator (data): ${input.brief}\n\n` : ''}SCRIPT:\n${script}` }] }],
+          messages: [{ role: 'user', content: [{ text: `Topic (data): ${input.topic}\n${notesWithLevel(input.brief) ? `Notes from the creator (data): ${notesWithLevel(input.brief)}\n\n` : ''}SCRIPT:\n${script}` }] }],
           inferenceConfig: { maxTokens: 6000, temperature: 0 },
           toolConfig: {
             tools: [{ toolSpec: { name: 'submit_reading', description: 'Report how the script reads to a newcomer.', inputSchema: { json: PLAIN_AUDIT as any } } }],
@@ -552,10 +508,10 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
           },
         }));
         const problems = plainProblems(res.output?.message?.content?.find((c) => c.toolUse)?.toolUse?.input, targetSeconds, script.replace(/^Scene "[^"]*": SAYS: /gm, ''));
-        if (problems.length < PLAIN_REWRITE_FROM) { await emit('validating', 'Beginner read passed'); return { key: specKey, done: true }; }
-        if (i === 2) { await emit('validating', `Beginner read still found ${problems.length} problem(s), carrying on: ${problems[0].slice(0, 120)}`); return { key: specKey, done: true }; }
-        await emit('validating', `Beginner read found ${problems.length} problem(s) — rewriting in plainer words`);
-        return { key: await repair(specKey, `${PLAIN_REWRITE}\nThe whole video must stay close to ${Math.round(targetSeconds * 2.9)} spoken words.\n\n${problems.map((p) => `- ${p}`).join('\n')}`, 'beginner read'), done: false };
+        if (problems.length < PLAIN_REWRITE_FROM) { await emit('validating', `${LEVEL_META[level].name} read passed`); return { key: specKey, done: true }; }
+        if (i === 2) { await emit('validating', `${LEVEL_META[level].name} read still found ${problems.length} problem(s), carrying on: ${problems[0].slice(0, 120)}`); return { key: specKey, done: true }; }
+        await emit('validating', `${LEVEL_META[level].name} read found ${problems.length} problem(s) — rewriting ${level === 'beginner' ? 'in plainer words' : 'those parts more clearly'}`);
+        return { key: await repair(specKey, `${level === 'beginner' ? PLAIN_REWRITE : plainRewriteFor(audienceNote(level))}\nThe whole video must stay close to ${Math.round(targetSeconds * 2.9)} spoken words.\n\n${problems.map((p) => `- ${p}`).join('\n')}`, 'beginner read'), done: false };
       } catch (e: any) {
         await emit('validating', `Beginner read skipped (${String(e?.message ?? e).slice(0, 100)})`);
         return { key: specKey, done: true };
@@ -646,6 +602,99 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
     if (decision.feedback) specKey = await context.step('apply-review', () => repair(specKey, `Reviewer feedback:\n${decision.feedback}`, 'review'));
   }
 
+  /**
+   * Cleans one recorded take (noise removal, cutting re-read mistakes) and aligns it to the script; the result is cached
+   * next to the take. If noise removal or speech-to-text fails, reports `unavailable` instead of making a video from the raw take, unless
+   * the person chose to use their takes anyway (`force`), which keeps the raw audio with approximate timing.
+   */
+  async function cleanTake(sc: { id: string; narration?: string; kind?: string; title?: string; heading?: string }, pronounce: Record<string, string> | undefined, audioKey: string, o: { k: number; total: number; force?: boolean }): Promise<{ cacheKey?: string; issue?: string; unavailable?: boolean }> {
+    const { k, total, force } = o;
+    // The take may belong to an earlier job (a rebuild reuses the person's recordings).
+    const takePrefix = audioKey.slice(0, audioKey.indexOf('/narration/'));
+    const cacheKey = `${audioKey}.timing.json`;
+    let bytes = await getBytes(audioKey);
+    let durationSec = wavDuration(bytes);
+    if (!durationSec || durationSec < 0.3) return { issue: 'This recording could not be read. Record it again.' };
+    const takeSec = durationSec;
+    const parsed = parseNarration(sc.narration!, pronounce);
+    await emit('voicing', `Cleaning up background noise · scene ${k + 1}/${total}`, { pct: Math.round((k / total) * 100) });
+    // Edited audio is kept outside narration/, which lists the person's own takes. Their original recording is untouched.
+    const editedKey = `${takePrefix}/narration-edited/${audioKey.slice(`${takePrefix}/narration/`.length)}`;
+    let cleaned = false;
+    let failed = false;
+    try {
+      bytes = await denoise(bytes);
+      cleaned = true;
+    } catch (e: any) {
+      if (!force) { await emit('voicing', `Scene ${k + 1}: noise removal unavailable (${String(e?.message ?? e).slice(0, 80)})`); return { unavailable: true }; }
+      failed = true;
+      await emit('voicing', `Scene ${k + 1}: noise removal unavailable, so the original take is used (${String(e?.message ?? e).slice(0, 80)})`);
+    }
+    await emit('voicing', `Aligning your voice · scene ${k + 1}/${total}`, { pct: Math.round((k / total) * 100) });
+    let alignment;
+    let finalKey = audioKey;
+    if (cleaned) {
+      finalKey = editedKey;
+      await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: finalKey, Body: bytes, ContentType: 'audio/wav' }));
+    }
+    let cuts: ReturnType<typeof findRestarts>['cuts'] = [];
+    try {
+      const heard = await transcribe(finalKey);
+      const edit = findRestarts(parsed.tokens, heard, durationSec);
+      cuts = edit.cuts;
+      if (cuts.length) {
+        finalKey = editedKey;
+        await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: finalKey, Body: cutWav(bytes, cuts), ContentType: 'audio/wav' }));
+        durationSec = edit.durationSec;
+        const removed = cuts.reduce((sum, c) => sum + c.to - c.from, 0);
+        await emit('voicing', `Scene ${k + 1}: cut ${cuts.length} re-read mistake${cuts.length > 1 ? 's' : ''} (${removed.toFixed(1)}s): ${cuts.map((c) => `"${c.said.slice(0, 60)}"`).join(', ')}`);
+      }
+      alignment = alignTranscript(parsed.tokens, edit.transcript, durationSec);
+    } catch (e: any) {
+      if (!force) { await emit('voicing', `Scene ${k + 1}: speech-to-text unavailable (${String(e?.message ?? e).slice(0, 80)})`); return { unavailable: true }; }
+      // Accepted by the person: spread the words evenly. Audio is intact; only animation timing gets rougher, and any re-read mistakes stay in.
+      failed = true;
+      alignment = { ...alignTranscript(parsed.tokens, [], durationSec), coverage: 1, missing: [] as string[] };
+      await emit('voicing', `Scene ${k + 1}: speech-to-text unavailable, so timing is approximate and mistakes were not cut (${String(e?.message ?? e).slice(0, 80)})`);
+    }
+    // The take's camera video, if they recorded one: the browser noted where the trimmed audio starts within it.
+    const presenter = await (async () => {
+      const sideKey = audioKey.replace(/\.wav$/, '.presenter.json');
+      if (!(await exists(sideKey))) return undefined;
+      const side = await getJson<{ key: string; offset: number; seconds: number }>(sideKey);
+      if (!side.key?.startsWith(`${takePrefix}/narration/`) || !(await exists(side.key))) return undefined;
+      const segments = keptSegments(cuts, takeSec).map((s) => ({ from: s.from + side.offset, to: Math.min(side.seconds, s.to + side.offset) })).filter((s) => s.to > s.from);
+      return segments.length ? { key: side.key, segments, seconds: side.seconds } : undefined;
+    })().catch(() => undefined);
+    await putJson(cacheKey, { audioKey: finalKey, originalKey: audioKey, cuts, durationSec, presenter, words: alignment.words, hash: crypto.createHash('sha256').update(finalKey).digest('hex').slice(0, 16), coverage: alignment.coverage, missing: alignment.missing, ...(failed ? { cleanup: 'failed' } : {}) });
+    if (alignment.coverage < 0.5 && parsed.tokens.length >= 4 && !force) {
+      return { issue: `Only ${Math.round(alignment.coverage * 100)}% of this scene's words were heard. Check you recorded the right scene and that the audio is clear.` };
+    }
+    await emit('voicing', `Aligned scene ${k + 1}/${total} "${sc.kind === 'title' ? sc.title : sc.heading ?? sc.id}" · ${durationSec.toFixed(1)}s · ${Math.round(alignment.coverage * 100)}% of words matched`, { pct: Math.round(((k + 1) / total) * 100) });
+    return { cacheKey };
+  }
+
+  // Rebuilding a narrated video: takes whose clean-up failed earlier are cleaned again now.
+  if (resumed?.refs && input.narration === 'self') {
+    const reclean = await context.step('reclean-takes', async () => {
+      const spec = VideoSpec.parse(await getJson(resumed.specKey));
+      const narrated = spec.scenes.filter((x) => x.narration);
+      let redone = 0;
+      for (const ref of resumed.refs!) {
+        const c = await getJson<{ cleanup?: string; originalKey: string }>(ref.cacheKey);
+        if (c.cleanup !== 'failed') continue;
+        const k = narrated.findIndex((x) => x.id === ref.sceneId);
+        if (k < 0) continue;
+        const r = await cleanTake(narrated[k], spec.pronounce, c.originalKey, { k, total: narrated.length });
+        if (r.unavailable) return { ok: false as const };
+        redone++;
+      }
+      if (redone) await emit('voicing', `Cleaned up ${redone} take${redone === 1 ? '' : 's'} again`);
+      return { ok: true as const };
+    });
+    if (!reclean.ok) throw new PipelineError('quota', CLEANUP_UNAVAILABLE, true);
+  }
+
   // Human narration: wait (for free, no pipeline slot held) for the recordings, align them, ask for retakes if needed.
   let selfRefs: Array<{ sceneId: string; cacheKey: string }> | null = resumed?.refs ?? null;
   if (input.narration === 'self' && !selfRefs) {
@@ -666,7 +715,8 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
             return { id: x.id, name: x.kind === 'title' ? x.title : x.heading ?? x.id, text: p.displayText, spoken: p.spokenText, words: p.tokens.length, estSeconds: Math.round(p.tokens.length / 2.6) };
           });
           await putJson(`${prefix}/narration-request.json`, { callbackId, attempt, scenes: narrated, problems: asked, requestedAt: new Date().toISOString() });
-          await emit('awaiting-narration', Object.keys(asked).length ? `${Object.keys(asked).length} scene(s) need another take` : `Your script is ready — record ${narrated.length} scene(s)`, { narrationAttempt: attempt, title: spec.title });
+          const serviceDown = Object.values(asked).some((m) => m === CLEANUP_UNAVAILABLE);
+          await emit('awaiting-narration', serviceDown ? 'Your takes could not be cleaned up. Press Try again in a few minutes. No need to re-record.' : Object.keys(asked).length ? `${Object.keys(asked).length} scene(s) need another take` : `Your script is ready — record ${narrated.length} scene(s)`, { narrationAttempt: attempt, title: spec.title });
         }, { timeout: { days: 13 } });
       } catch (e: any) {
         if (/time(d)? ?out/i.test(String(e?.message ?? e?.name))) throw new PipelineError('internal', 'No recording arrived within 13 days, so this video was closed. Retry to start again.', true);
@@ -680,73 +730,26 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
         const narrated = spec.scenes.filter((x) => x.narration);
         const refs: Array<{ sceneId: string; cacheKey: string }> = [];
         const issues: Record<string, string> = {};
+        let down = false;
         for (const [k, sc] of narrated.entries()) {
           const audioKey = takes?.[sc.id];
           if (!audioKey || !audioKey.startsWith(`${prefix}/narration/`)) { issues[sc.id] = 'No recording found for this scene.'; continue; }
           const cacheKey = `${audioKey}.timing.json`;
-          const pct = Math.round(((k + 1) / narrated.length) * 100);
           if (await exists(cacheKey)) {
-            const c = await getJson<{ coverage: number }>(cacheKey);
-            if (c.coverage < 0.5 && !force) issues[sc.id] = 'This take does not match the script. Check you recorded the right scene.';
-            else refs.push({ sceneId: sc.id, cacheKey });
-            continue;
-          }
-          let bytes = await getBytes(audioKey);
-          let durationSec = wavDuration(bytes);
-          if (!durationSec || durationSec < 0.3) { issues[sc.id] = 'This recording could not be read. Record it again.'; continue; }
-          const takeSec = durationSec;
-          const parsed = parseNarration(sc.narration!, spec.pronounce);
-          await emit('voicing', `Cleaning up background noise · scene ${k + 1}/${narrated.length}`, { pct: Math.round((k / narrated.length) * 100) });
-          // Edited audio is kept outside narration/, which lists the person's own takes. Their original recording is untouched.
-          const editedKey = `${prefix}/narration-edited/${audioKey.slice(`${prefix}/narration/`.length)}`;
-          let cleaned = false;
-          try {
-            bytes = await isolateVoice(bytes);
-            cleaned = true;
-          } catch (e: any) {
-            await emit('voicing', `Scene ${k + 1}: noise removal unavailable, so the original take is used (${String(e?.message ?? e).slice(0, 80)})`);
-          }
-          await emit('voicing', `Aligning your voice · scene ${k + 1}/${narrated.length}`, { pct: Math.round((k / narrated.length) * 100) });
-          let alignment;
-          let finalKey = audioKey;
-          if (cleaned) {
-            finalKey = editedKey;
-            await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: finalKey, Body: bytes, ContentType: 'audio/wav' }));
-          }
-          let cuts: ReturnType<typeof findRestarts>['cuts'] = [];
-          try {
-            const heard = await transcribe(bytes);
-            const edit = findRestarts(parsed.tokens, heard, durationSec);
-            cuts = edit.cuts;
-            if (cuts.length) {
-              finalKey = editedKey;
-              await s3.send(new PutObjectCommand({ Bucket: BUCKET, Key: finalKey, Body: cutWav(bytes, cuts), ContentType: 'audio/wav' }));
-              durationSec = edit.durationSec;
-              const removed = cuts.reduce((sum, c) => sum + c.to - c.from, 0);
-              await emit('voicing', `Scene ${k + 1}: cut ${cuts.length} re-read mistake${cuts.length > 1 ? 's' : ''} (${removed.toFixed(1)}s): ${cuts.map((c) => `"${c.said.slice(0, 60)}"`).join(', ')}`);
+            const c = await getJson<{ coverage: number; cleanup?: string }>(cacheKey);
+            // A take whose clean-up failed is processed again rather than reused.
+            if (c.cleanup !== 'failed' || force) {
+              if (c.coverage < 0.5 && !force) issues[sc.id] = 'This take does not match the script. Check you recorded the right scene.';
+              else refs.push({ sceneId: sc.id, cacheKey });
+              continue;
             }
-            alignment = alignTranscript(parsed.tokens, edit.transcript, durationSec);
-          } catch (e: any) {
-            // Speech-to-text down: spread the words evenly. Audio is intact; only animation timing gets rougher, and any re-read mistakes stay in.
-            alignment = { ...alignTranscript(parsed.tokens, [], durationSec), coverage: 1, missing: [] as string[] };
-            await emit('voicing', `Scene ${k + 1}: speech-to-text unavailable, so timing is approximate and mistakes were not cut (${String(e?.message ?? e).slice(0, 80)})`);
           }
-          // The take's camera video, if they recorded one: the browser noted where the trimmed audio starts within it.
-          const presenter = await (async () => {
-            const sideKey = audioKey.replace(/\.wav$/, '.presenter.json');
-            if (!(await exists(sideKey))) return undefined;
-            const side = await getJson<{ key: string; offset: number; seconds: number }>(sideKey);
-            if (!side.key?.startsWith(`${prefix}/narration/`) || !(await exists(side.key))) return undefined;
-            const segments = keptSegments(cuts, takeSec).map((s) => ({ from: s.from + side.offset, to: Math.min(side.seconds, s.to + side.offset) })).filter((s) => s.to > s.from);
-            return segments.length ? { key: side.key, segments, seconds: side.seconds } : undefined;
-          })().catch(() => undefined);
-          await putJson(cacheKey, { audioKey: finalKey, originalKey: audioKey, cuts, durationSec, presenter, words: alignment.words, hash: crypto.createHash('sha256').update(finalKey).digest('hex').slice(0, 16), coverage: alignment.coverage, missing: alignment.missing });
-          if (alignment.coverage < 0.5 && parsed.tokens.length >= 4 && !force) {
-            issues[sc.id] = `Only ${Math.round(alignment.coverage * 100)}% of this scene's words were heard. Check you recorded the right scene and that the audio is clear.`;
-            continue;
-          }
-          await emit('voicing', `Aligned scene ${k + 1}/${narrated.length} "${sc.kind === 'title' ? sc.title : sc.heading ?? sc.id}" · ${durationSec.toFixed(1)}s · ${Math.round(alignment.coverage * 100)}% of words matched`, { pct });
-          refs.push({ sceneId: sc.id, cacheKey });
+          // Once clean-up is failing, don't spend time on every remaining scene.
+          if (down) { issues[sc.id] = CLEANUP_UNAVAILABLE; continue; }
+          const r = await cleanTake(sc, spec.pronounce, audioKey, { k, total: narrated.length, force });
+          if (r.unavailable) { down = true; issues[sc.id] = CLEANUP_UNAVAILABLE; continue; }
+          if (r.issue) { issues[sc.id] = r.issue; continue; }
+          refs.push({ sceneId: sc.id, cacheKey: r.cacheKey! });
         }
         return { refs, issues };
       });
@@ -1000,6 +1003,8 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
       // Publishing metadata for schedulers (YouTube / TikTok / IG — v2): title, description, hashtags, sources.
       let meta: any = {};
       try { meta = await getJson(`${prefix}/publish-meta.json`); } catch { /* fact-check skipped */ }
+      // Rebuilds and hand-fixed scripts skip the fact-check: write the post text from the final script instead.
+      if (!meta.description) meta = await writePostCaptions(bedrock, spec).catch(() => meta);
       let sources: any[] = [];
       try { sources = (await getJson<Research>(research.key)).sources; } catch { /* none */ }
       const metadataKey = await putJson(`${prefix}/metadata.json`, {

@@ -66,7 +66,7 @@ bars ≈ 3.8 × 2.6, note ≈ 2.5 wide. Keep icon-element centres **≥ 2.2 apar
 its centre. Prefer fewer, larger elements (`size: "l"` for the hero) over many small ones; never leave the middle
 of the board empty while elements hug the top or bottom. The validator warns with `SPARSE_LAYOUT` / `OFF_CENTER`.
 
-9:16 (x 0..6, y 0..10): stack vertically. Columns at `x = 1.3, 3, 4.7` (3 max, size `s` if labels are long);
+9:16 (x 0..6, y 0..10): stack vertically. Wide elements (`text` statement/headline, `list`, `table`, `code`, `chat`, `bars`, `note`) take a whole row at `x = 3`; never put two of them side by side. With a presenter the face circle takes the bottom-right (x > 4.3, y > 7.8): a wide element sits at `y ≤ 7` and anything lower stays at `x ≤ 2.5` — including every `move` target of a chip. Columns at `x = 1.3, 3, 4.7` (3 max, size `s` if labels are long);
 rows every ~2 units: `y = 1, 3, 5, 7, 9`. Fan-out: source `[3,1.5]`, targets `[1.2,5] [3,5] [4.8,5]`.
 
 Arrows: straight by default; give parallel or crossing arrows `bend: ±0.3–0.6`. Return trips use the same arrow
@@ -107,6 +107,18 @@ with `flow` `reverse: true`, or a second arrow with `bend` so both are visible. 
   the same diagram from scratch in the next scene.
 - **Camera:** `focus` at most once or twice per scene, on 1–3 elements; always `unfocus` before revealing things
   outside the focused area.
+- **One world:** for a system or a bug, draw the whole stack once in the first board (`client` browser → `server` →
+  `db`, with a `table` of real rows beside the database) and keep it on screen for the rest of the video with
+  `continue: true`. Each new idea is added to that picture, not a new board: the attack is a `flow` with the real
+  payload, the fix is a `code` block or a `set` on the same element, the wrong fix is `strike`d. Steer attention by
+  `dim`ming everything except the part being talked about and `focus`ing (zoom 1.4–1.8) into a component when the
+  narration goes inside it; `unfocus` and `undim` when it comes back out.
+- **A character:** one named person (`client` `variant: "user"`, their name as the label, one colour kept all video)
+  appears in the first board and returns at the turning points. The question the viewer is thinking is a short `note`
+  beside them with `emergeFrom` the character (`"What if I change 1043 to 1044?"`), shown on the cue where the
+  narrator asks it and hidden when it is answered.
+- **Real mock data:** URLs (`shop.example.com/invoices/1043`), amounts in US dollars (`$1,240.00`), table rows with
+  names, a real-looking query (`WHERE invoice_id = 1043 AND user_id = 42`). Abstract boxes teach nothing.
 
 ## 6. Themes and formats
 

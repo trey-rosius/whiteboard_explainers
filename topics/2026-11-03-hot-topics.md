@@ -3,18 +3,18 @@
 From Hacker News, Help Net Security, AI Weekly, Tech Startups, CISO Series (week of Nov 1–3 2026).
 [x] = already made. News topics post-date Claude's knowledge: give each a fact brief (see batch-*.json).
 
-- [ ] Binance's $6.3B crypto heist with no private-key leak
+- [x] Binance's $6.3B crypto heist with no private-key leak
 - [ ] Brotli compression bug CVE-2026-111497
-- [ ] Gheist: stolen GitHub tokens dumping repo secrets via workflows
+- [x] Gheist: stolen GitHub tokens dumping repo secrets via workflows
 - [x] GitHub's npm package firewall
-- [ ] Polymarket drained via a compromised monitoring vendor script
+- [x] Polymarket drained via a compromised monitoring vendor script
 - [ ] Ivanti VPN zero-days chained together
-- [ ] Hackers heating supermarket fridges to 50°C (OT attacks)
+- [x] Hackers heating supermarket fridges to 50°C (OT attacks)
 - [ ] Fake nuclear alerts pushed through hacked emergency apps
 - [ ] Tampered Claude Code extension installing an SSH backdoor
 - [ ] Escaping the built-in browsers of AI coding tools
 - [ ] Teams-based fake IT help desk attacks
-- [ ] Microsoft Authenticator Android account takeover flaw
+- [x] Microsoft Authenticator Android account takeover flaw
 - [ ] Tailscale SSH privilege-escalation fixes
 - [ ] Volt Typhoon's rotating relay network
 - [ ] NIST post-quantum migration deadlines

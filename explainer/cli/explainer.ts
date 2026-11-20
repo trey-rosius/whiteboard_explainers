@@ -4,7 +4,7 @@
  *
  *   npm run explainer -- setup                       generate SFX + preview plan
  *   npm run explainer -- icons <query>               find icon ids
- *   npm run explainer -- validate <spec.json> [--fix] schema + layout + timing + pacing checks (--fix: auto-layout)
+ *   npm run explainer -- validate <spec.json> [--fix] schema + layout + timing + pacing checks (--fix: shorten text, mend steps, auto-layout)
  *   npm run explainer -- tts <spec.json> [--force] [--upload]   narration audio + word timings (cached)
  *   npm run explainer -- qa <spec.json> [--scene id] contact sheets of key frames → out/explainer/<id>/qa
  *   npm run explainer -- studio <spec.json>          open Remotion Studio on the compiled plan
@@ -241,13 +241,12 @@ async function main() {
     }
     case 'validate': {
       if (flag('fix')) {
-        const { autofixLayout, autofixText } = await import('../engine/autofix');
+        const { autofix } = await import('../engine/autofix');
         const raw = loadSpecRaw(positional[0]);
         const pre = VideoSpec.safeParse(raw);
         const opts = { timings: pre.success ? freshTimings(pre.data) : {}, resolveIcon };
-        const text = autofixText(raw, opts);
-        const fixed = autofixLayout(text.spec, opts);
-        const changes = [...text.changes, ...fixed.changes];
+        const fixed = autofix(raw, opts);
+        const changes = fixed.changes;
         changes.forEach((c) => console.log(`  ↦ ${c}`));
         if (changes.length) fs.writeFileSync(path.resolve(positional[0]), JSON.stringify(fixed.spec, null, 2));
       }

@@ -12,7 +12,7 @@ import { calendar, explainer } from 'aws-blocks';
 import { THEME_IDS, THEME_META, type ThemeChoice } from '../explainer/engine/theme-list';
 import { html, nothing, type TemplateResult } from 'lit-html';
 import { unsafeSVG } from 'lit-html/directives/unsafe-svg.js';
-import { ArrowLeft, Ban, CalendarDays, CalendarPlus, Check, ChevronLeft, ChevronRight, CircleCheck, Clock, Copy, Download, ExternalLink, Film, LayoutGrid, LoaderCircle, Plus, RotateCcw, Rows3, TriangleAlert, Upload, X } from 'lucide-static';
+import { ArrowLeft, Ban, CalendarDays, CalendarPlus, Check, ChevronLeft, ChevronRight, CircleCheck, Clock, Copy, Download, ExternalLink, Film, LayoutGrid, LoaderCircle, Plus, RotateCcw, Rows3, Share2, TriangleAlert, Upload, X } from 'lucide-static';
 import { siInstagram, siTiktok, siYoutube, siYoutubeshorts } from 'simple-icons';
 
 const icon = (svg: string, cls = 'w-4 h-4') => html`<span class="inline-flex shrink-0 ${cls} [&>svg]:w-full [&>svg]:h-full">${unsafeSVG(svg)}</span>`;
@@ -105,7 +105,48 @@ const state = {
   composer: null as Composer | null, videos: null as LibraryVideo[] | null,
   toast: null as { text: string; tone: 'ok' | 'warn' | 'error' } | null,
   dragId: '', dropKey: '',
+  /** The finished video, loaded into the page so the phone's share sheet can hand it straight to an app. */
+  share: { postId: '', status: 'idle' as 'idle' | 'loading' | 'ready' | 'unsupported' | 'error', file: null as File | null },
 };
+
+/**
+ * Only phones and tablets: there TikTok, Instagram and YouTube are installed apps that accept a shared video. A computer's
+ * share sheet (Mail, Messages, AirDrop) can't reach them, and no website can hand a file to another, so it gets Download.
+ */
+const isPhone = () => window.matchMedia?.('(pointer: coarse)').matches && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent + (navigator.maxTouchPoints > 1 ? ' iPad' : ''));
+const canShareFiles = () => {
+  if (!isPhone()) return false;
+  try { return !!navigator.canShare?.({ files: [new File([new Uint8Array(1)], 'x.mp4', { type: 'video/mp4' })] }); } catch { return false; }
+};
+
+/** Loads the video once per post, in the background, so tapping Share opens the share sheet at once (it must follow the tap within seconds). */
+async function prepareShare(d: PostDetail) {
+  if (state.share.postId === d.postId && state.share.status !== 'error') return;
+  state.share = { postId: d.postId, status: canShareFiles() ? 'loading' : 'unsupported', file: null };
+  if (state.share.status === 'unsupported' || !d.videoUrl) return;
+  draw();
+  try {
+    const res = await fetch(d.videoUrl);
+    if (!res.ok) throw new Error(String(res.status));
+    const slug = d.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'video';
+    const file = new File([await res.blob()], `${slug}.mp4`, { type: 'video/mp4' });
+    if (state.share.postId === d.postId) state.share = { postId: d.postId, status: 'ready', file };
+  } catch { if (state.share.postId === d.postId) state.share = { postId: d.postId, status: 'error', file: null }; }
+  draw();
+}
+
+/** Copies this platform's caption, then opens the share sheet with the video: pick the app, paste the caption, post. */
+async function shareTo(d: PostDetail, platform: PlatformId) {
+  const file = state.share.file;
+  if (!file) return;
+  try { await navigator.clipboard.writeText(captionFor(d, platform)); } catch { /* still share the video; the caption has its own Copy button */ }
+  try {
+    await navigator.share({ files: [file], title: d.title });
+    toast(`Caption copied. Paste it in ${PLATFORMS[platform].name}, then tick Mark posted here.`);
+  } catch (e: any) {
+    if (e?.name !== 'AbortError') toast('Could not open sharing. Use Download instead.', 'error');
+  }
+}
 let deps: { draw: () => void; navigate: (url: string) => void; voices: () => VoiceOption[] } = { draw: () => {}, navigate: () => {}, voices: () => [] };
 let poll: ReturnType<typeof setInterval> | null = null;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -167,6 +208,7 @@ async function loadDetail(postId: string, keepEdits = false) {
     } else { state.dirty.clear(); state.confirmDelete = false; }
     state.detail = d;
     if (!keepEdits || !state.reschedule) state.reschedule = toLocalInput(new Date(d.scheduledAt));
+    if (d.videoUrl) prepareShare(d);
   } catch (e) { state.detail = null; state.detailError = errText(e); }
   draw();
 }
@@ -714,6 +756,9 @@ function platformRow(d: PostDetail, p: PlatformState) {
         <span class="text-sm font-medium text-white">${meta.name}</span>
         ${p.posted && p.postedAt ? html`<span class="text-[11px] font-mono text-emerald-300/80">${relative(new Date(p.postedAt))} ${fmtTime(new Date(p.postedAt))}</span>` : nothing}
         <div class="ml-auto flex items-center gap-2">
+          ${state.share.postId === d.postId && state.share.status === 'ready' ? html`<button type="button"
+              class="rounded-lg px-3 py-2.5 sm:px-2.5 sm:py-1.5 text-xs font-medium inline-flex items-center gap-1.5 border border-zinc-600 text-zinc-100 hover:border-zinc-400 transition"
+              title="Copies the caption, then opens your phone's share sheet with the video: pick ${meta.name}" @click=${() => shareTo(d, p.platform)}>${icon(Share2, 'w-3.5 h-3.5')} Share</button>` : nothing}
           ${copyBtn(captionFor(d, p.platform), `${meta.name} caption`, 'Caption')}
           <a class="inline-flex items-center gap-1.5 py-2 sm:py-0 text-[11px] font-mono text-zinc-400 hover:text-white transition" href=${meta.upload} target="_blank" rel="noopener noreferrer">${icon(ExternalLink, 'w-3 h-3')} Upload</a>
           <button type="button" ?disabled=${!canPost} title=${canPost ? '' : 'The video is not ready yet'}
@@ -745,7 +790,14 @@ function drawer() {
         </div>
         ${d.warnings.map((w) => html`<div class="flex gap-2 rounded-xl border border-amber-400/30 bg-amber-400/5 p-3 text-xs text-amber-200">${icon(TriangleAlert, 'w-3.5 h-3.5 mt-0.5')}${w}</div>`)}
         ${videoPanel(d)}
-        ${d.downloadUrl ? html`<a class="w-full rounded-xl bg-white text-black text-sm font-semibold px-4 py-2.5 hover:bg-zinc-200 transition inline-flex items-center justify-center gap-2" href=${d.downloadUrl}>${icon(Download)} Download MP4</a>` : nothing}
+        ${d.downloadUrl ? html`<a class="w-full rounded-xl ${state.share.status === 'ready' ? 'border border-zinc-700 text-zinc-200 hover:border-zinc-500' : 'bg-white text-black font-semibold hover:bg-zinc-200'} text-sm px-4 py-2.5 transition inline-flex items-center justify-center gap-2" href=${d.downloadUrl}>${icon(Download)} Download MP4</a>` : nothing}
+        ${d.videoUrl && state.share.postId === d.postId ? ({
+          loading: html`<p class="text-xs text-zinc-500 inline-flex items-center gap-2">${icon(LoaderCircle, 'w-3.5 h-3.5 animate-spin')} Getting the video ready to share…</p>`,
+          ready: html`<p class="text-xs text-emerald-300/90">Ready: tap <b>Share</b> next to a platform. The caption is copied and the app opens with the video, so you just paste and post.</p>`,
+          error: html`<p class="text-xs text-amber-300">Couldn't load the video for sharing. Use Download instead.</p>`,
+          unsupported: html`<p class="text-xs text-zinc-400">On a computer: download the video, then use <b>Upload</b> for each platform and drop the file in. To skip the download, open this page on your phone: <b>Share</b> sends the video straight into the TikTok, Instagram or YouTube app.</p>`,
+          idle: nothing,
+        } as Record<string, unknown>)[state.share.status] : nothing}
 
         <section class="space-y-2">
           ${fieldLabel('Post to')}

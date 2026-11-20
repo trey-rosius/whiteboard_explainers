@@ -8,6 +8,7 @@ import { unsafeSVG } from 'lit-html/directives/unsafe-svg.js';
 import { Check, CircleStop, LoaderCircle, Mic, RotateCcw, TriangleAlert, Upload, Video, VideoOff } from 'lucide-static';
 import { analyse, encodeWav, mixToMono, normalisePeak, TAKE_SAMPLE_RATE, trimSilence } from './audio';
 import { openScriptEditor, scriptEditorView } from './script-editor';
+import { CLEANUP_UNAVAILABLE } from '../explainer/engine/narration';
 import { PencilLine } from 'lucide-static';
 
 const icon = (svg: string, cls = 'w-4 h-4') => html`<span class="inline-flex shrink-0 ${cls} [&>svg]:w-full [&>svg]:h-full">${unsafeSVG(svg)}</span>`;
@@ -250,7 +251,8 @@ const sentences = (text: string) => text.replace(/([.!?]["'”)]*)\s+/g, '$1\n')
 
 function sceneCard(sc: Scene, i: number) {
   const busy = st.busy[sc.id];
-  const problem = st.problems[sc.id];
+  // The banner above explains a clean-up outage once; the take itself is fine.
+  const problem = st.problems[sc.id] === CLEANUP_UNAVAILABLE ? undefined : st.problems[sc.id];
   const anotherActive = !!st.active && st.active !== sc.id;
   const btn = 'rounded-xl text-sm px-3 py-2.5 sm:py-2 inline-flex items-center gap-2 transition disabled:opacity-40 disabled:cursor-not-allowed';
   return html`
@@ -298,9 +300,11 @@ export function recorderView() {
   if (st.submitted) {
     return html`<section class="rounded-3xl border border-emerald-500/30 bg-emerald-500/5 p-6 flex items-center gap-3 text-sm text-emerald-200">${icon(LoaderCircle, 'w-4 h-4 animate-spin')} Recordings received. Matching your voice to the script…</section>`;
   }
-  const done = st.scenes.filter((x) => x.take && !st.problems[x.id]).length;
+  const done = st.scenes.filter((x) => x.take && (!st.problems[x.id] || st.problems[x.id] === CLEANUP_UNAVAILABLE)).length;
   const total = st.scenes.length;
-  const flagged = Object.keys(st.problems).filter((id) => st.scenes.find((x) => x.id === id)?.take);
+  // A clean-up failure is not a problem with the take: the same takes go again once it's back.
+  const serviceDown = Object.values(st.problems).some((m) => m === CLEANUP_UNAVAILABLE);
+  const flagged = Object.keys(st.problems).filter((id) => st.problems[id] !== CLEANUP_UNAVAILABLE && st.scenes.find((x) => x.id === id)?.take);
   const anyBusy = Object.keys(st.busy).length > 0;
   const allHaveTakes = total > 0 && st.scenes.every((x) => x.take);
   const seconds = st.scenes.reduce((a, x) => a + (x.take?.seconds ?? 0), 0);
@@ -325,6 +329,7 @@ export function recorderView() {
       </div>
       <div class="h-1.5 rounded-full bg-zinc-800 overflow-hidden"><div class="h-1.5 bg-emerald-400 transition-all duration-500" style="width:${total ? (done / total) * 100 : 0}%"></div></div>
       ${st.error ? html`<p class="text-xs font-mono text-rose-400">${st.error}</p>` : nothing}
+      ${serviceDown ? html`<div class="rounded-xl border border-amber-400/50 bg-amber-400/10 p-4 text-sm text-amber-100 flex flex-wrap items-center justify-between gap-3"><span class="max-w-[60ch]">Your takes are saved, but they couldn't be cleaned up: noise removal or speech-to-text failed. Press Try again in a few minutes. You don't need to record anything again.</span><button type="button" class="rounded-xl bg-white text-black text-sm font-semibold px-4 py-2 hover:bg-zinc-200 transition disabled:opacity-40" ?disabled=${anyBusy || st.submitting} @click=${() => submit()}>${st.submitting ? 'Sending…' : 'Try again'}</button></div>` : nothing}
       <div class="space-y-3">${st.scenes.map(sceneCard)}</div>
       <div class="flex flex-wrap items-center justify-end gap-3">
         ${flagged.length && !anyBusy ? html`<button type="button" class="text-sm text-zinc-400 hover:text-white transition" title="Use these takes even though they don't seem to match the script" @click=${() => submit(true)}>Use my takes anyway</button>` : nothing}

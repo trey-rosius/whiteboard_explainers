@@ -22,6 +22,7 @@ import { createHash, timingSafeEqual } from 'node:crypto';
 import { ApiError } from '@aws-blocks/core';
 import { THEME_IDS, isThemeName, type ThemeChoice } from '../explainer/engine/theme-list';
 import { CAPTION_STYLES, isCaptionStyle, type CaptionChoice } from '../explainer/engine/caption-list';
+import { LEVELS, isLevel, type Level } from '../explainer/engine/levels';
 import { applyScriptEdits, editableScenes, type SceneEdit } from '../explainer/engine/script-edit';
 import { validate } from '../explainer/engine/validate';
 import { parseNarration } from '../explainer/engine/narration';
@@ -29,6 +30,8 @@ import { parseNarration } from '../explainer/engine/narration';
 const cleanTheme = (v: unknown): ThemeChoice => (isThemeName(v) ? v : 'auto');
 const cleanCaptions = (v: unknown): CaptionChoice => (isCaptionStyle(v) ? v : 'auto');
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime';
+import { writePostCaptions } from '../explainer/pipeline/publish-captions';
 
 const scope = new Scope('video');
 const s3Client = new S3Client({
@@ -68,6 +71,8 @@ export const ExplainerJobSchema = z.object({
   theme: z.enum([...THEME_IDS, 'auto']),
   /** Caption design; absent or 'auto' lets the harness pick one that reads well on the background. */
   captions: z.enum([...CAPTION_STYLES, 'auto']).optional(),
+  /** Who the video is for; absent means beginner. */
+  level: z.enum(LEVELS).optional(),
   voiceName: z.string().optional(),
   voiceId: z.string().optional(),
   brief: z.string().optional(),
@@ -334,6 +339,7 @@ async function sweep(force = false) {
 }
 
 // Presigned PUTs from the browser: without this the SDK signs a checksum of the empty body and the upload fails.
+const bedrockClient = new BedrockRuntimeClient({ region: process.env.AWS_REGION || 'us-east-1', maxAttempts: 4 });
 const uploadClient = new S3Client({ region: process.env.AWS_REGION || 'us-east-1', requestChecksumCalculation: 'WHEN_REQUIRED', responseChecksumValidation: 'WHEN_REQUIRED' });
 
 async function readNarrationRequest(jobId: string): Promise<any | null> {
@@ -423,7 +429,7 @@ export const explainerDispatch = new AsyncJob(scope, 'explainer-dispatch', {
         InvocationType: 'Event',
         DurableExecutionName: job.jobId, // idempotent: a duplicate start is rejected by Lambda
         Payload: new TextEncoder().encode(JSON.stringify({
-          topic: job.topic, brief: job.brief, minutes: job.minutes, format: job.format, theme: job.theme, captions: job.captions, voiceId: job.voiceId, episodeId: job.jobId, narration: job.narration, resumeFrom: job.resumeFrom, recentThemes: await recentThemes(),
+          topic: job.topic, brief: job.brief, minutes: job.minutes, format: job.format, theme: job.theme, captions: job.captions, level: job.level, voiceId: job.voiceId, episodeId: job.jobId, narration: job.narration, resumeFrom: job.resumeFrom, recentThemes: await recentThemes(),
         })),
       }));
       if (res.DurableExecutionArn) await setState(job.jobId, 'running', { executionArn: res.DurableExecutionArn });
@@ -443,7 +449,7 @@ export const explainerDispatch = new AsyncJob(scope, 'explainer-dispatch', {
 const userError = (message: string, status = 400) => new ApiError(message, status);
 
 type StartInput = {
-  topic: string; minutes?: number; format?: '16:9' | '9:16'; theme?: ThemeChoice; captions?: CaptionChoice; brief?: string; voiceId?: string;
+  topic: string; minutes?: number; format?: '16:9' | '9:16'; theme?: ThemeChoice; captions?: CaptionChoice; level?: Level; brief?: string; voiceId?: string;
   /** "self" = the user records the narration; the pipeline pauses for it after the script is ready. */
   narration?: 'self';
   /** Client-generated id per submit click: repeating it returns the same job instead of creating another. */
@@ -471,8 +477,8 @@ const cleanBrief = (b: unknown) => {
 };
 
 const requestJobId = (requestId: string) => `ex-r${createHash('sha256').update(requestId).digest('hex').slice(0, 14)}`;
-const sameSettings = (a: ExplainerJob, b: { topic: string; format: string; minutes: number }) =>
-  a.topic.toLowerCase() === b.topic.toLowerCase() && a.format === b.format && Math.abs(a.minutes - b.minutes) < 0.01;
+const sameSettings = (a: ExplainerJob, b: { topic: string; format: string; minutes: number; level?: Level }) =>
+  a.topic.toLowerCase() === b.topic.toLowerCase() && a.format === b.format && Math.abs(a.minutes - b.minutes) < 0.01 && (a.level ?? 'beginner') === (b.level ?? 'beginner');
 
 /** Jobs that never spent money don't count against the daily limit. */
 const countsTowardLimit = (j: ExplainerJob) =>
@@ -510,6 +516,7 @@ async function createJobs(inputs: Array<StartInput & { retryOf?: string; batchId
       topic, minutes, format,
       theme: cleanTheme(input.theme),
       captions: cleanCaptions(input.captions),
+      level: isLevel(input.level) && input.level !== 'beginner' ? input.level : undefined,
       voiceName: narration ? 'Your voice' : voice?.name, voiceId: voice?.id, narration, resumeFrom: input.resumeFrom,
       brief: cleanBrief(input.brief),
       batchId: input.batchId ?? batchId, retryOf: input.retryOf, requestId,
@@ -643,7 +650,7 @@ export const explainer = new ApiNamespace(scope, 'explainer', (context) => locke
     if (job.state !== 'failed' && job.state !== 'cancelled') throw userError('Only failed or cancelled videos can be retried.');
     if (job.errorKind === 'rejected') throw userError('This topic was rejected by the research agent — rephrase it and start a new video.');
     const [fresh] = await createJobs([{
-      topic: job.topic, brief: job.brief, minutes: job.minutes, format: job.format, theme: job.theme, captions: job.captions, voiceId: job.voiceId,
+      topic: job.topic, brief: job.brief, minutes: job.minutes, format: job.format, theme: job.theme, captions: job.captions, level: job.level, voiceId: job.voiceId,
       requestId: `retry:${job.jobId}${job.retryRound ? `:${job.retryRound}` : ''}`, retryOf: job.jobId, batchId: job.batchId, narration: job.narration, resumeFrom: job.narration ? job.jobId : undefined,
     }]);
     await explainerJobsTable.put({ ...job, retriedAs: fresh.jobId });
@@ -1047,6 +1054,14 @@ export const calendar = new ApiNamespace(scope, 'calendar', (context) => locked(
       const { bucket } = explainerResources();
       if (video.metadataKey) {
         try { meta = JSON.parse(await (await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: video.metadataKey }))).Body!.transformToString()); } catch { /* older videos have no metadata */ }
+      }
+      // Rebuilt and hand-fixed videos have no description: write one from the final script, once, and keep it.
+      if (!post.description && !meta.description && video.specKey && video.metadataKey) {
+        try {
+          const spec = await readBucketJson(video.specKey);
+          meta = { ...meta, ...(await writePostCaptions(bedrockClient, spec)) };
+          await writeBucketJson(video.metadataKey, meta);
+        } catch { /* the kit still works; the description box stays empty to write by hand */ }
       }
       if (video.videoKey) {
         const slug = String(d.title).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || job.jobId;

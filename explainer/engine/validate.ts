@@ -212,6 +212,12 @@ function gridSpan(b: Rect): string {
   return `x ${gx(b.x)}–${gx(b.x + b.w)}, y ${gy(b.y)}–${gy(b.y + b.h)}`;
 }
 
+/** A px centre back in grid units (quarter-cell), for the auto-layout to tell which position of a moved element is at fault. */
+function gridPos(format: Format, p: { x: number; y: number }): [number, number] {
+  const c = CONTENT[format];
+  return [Math.round(((p.x - c.x) / (c.w / c.cols)) * 4) / 4, Math.round(((p.y - c.y) / (c.h / c.rows)) * 4) / 4];
+}
+
 function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>, ps: PlanScene, format: Format, fps: number, issues: Issue[], isLastScene = false, afterBoard = false, presenter = false) {
   const where = `scene "${sc.id}"`;
   gridFormat = format;
@@ -233,6 +239,7 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
     const st = foldScene(ps, f);
     const t = `${where} @${(f / fps).toFixed(1)}s`;
     const placed: Array<{ id: string; box: Rect; shape: Rect }> = [];
+    const posOf: Record<string, [number, number]> = {};
     for (const el of ps.elements) {
       const s = st.els[el.id];
       if (!s.visible) continue;
@@ -240,12 +247,16 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
       if (!isPlaced(el.spec) || !s.pos) continue;
       const g = footprint(effectiveSpec(el, s), s.pos);
       placed.push({ id: el.id, box: g.box, shape: g.shape });
+      posOf[el.id] = gridPos(format, s.pos);
       if (g.box.x < bounds.x || g.box.y < bounds.y || g.box.x + g.box.w > bounds.x + bounds.w || g.box.y + g.box.h > bounds.y + bounds.h) {
         const side = g.box.x < bounds.x ? 'left' : g.box.x + g.box.w > bounds.x + bounds.w ? 'right' : g.box.y < bounds.y ? 'top' : 'bottom';
-        issues.push({ level: 'error', code: 'OUT_OF_BOUNDS', where: `${where} element "${el.id}"`, scene: sc.id, ids: [el.id], message: `"${el.id}" spills off the ${side} of the safe area (it spans ${gridSpan(g.box)}; the board is x 0–${content.cols}, y 0–${content.rows}).`, fix: `Move it toward the centre (grid centre is [${content.cols / 2}, ${content.rows / 2}]), use size "s", or shorten its text.` });
+        issues.push({ level: 'error', code: 'OUT_OF_BOUNDS', where: `${where} element "${el.id}"`, scene: sc.id, ids: [el.id], data: { frame: f, side, pos: { [el.id]: posOf[el.id] } }, message: `"${el.id}" spills off the ${side} of the safe area (it spans ${gridSpan(g.box)}; the board is x 0–${content.cols}, y 0–${content.rows}).`, fix: `Move it toward the centre (grid centre is [${content.cols / 2}, ${content.rows / 2}]), use size "s", or shorten its text.` });
       } else if (presenter && intersection(g.box, PRESENTER[format].clear) > 0) {
         // Same code as spilling off the board, so the auto-layout moves it out of the corner too.
-        issues.push({ level: 'error', code: 'OUT_OF_BOUNDS', where: `${where} element "${el.id}"`, scene: sc.id, ids: [el.id], message: `"${el.id}" (spans ${gridSpan(g.box)}) is in the bottom-right corner, where the narrator's face is shown (${gridSpan(PRESENTER[format].clear)}).`, fix: `Move it left or up, out of that corner, or use size "s".` });
+        // How far up or left its centre must go for the box to clear the circle's rectangle, in grid units.
+        const z = PRESENTER[format].clear, cellW = content.w / content.cols, cellH = content.h / content.rows;
+        const maxY = Math.floor((posOf[el.id][1] - (g.box.y + g.box.h - z.y) / cellH) * 4) / 4, maxX = Math.floor((posOf[el.id][0] - (g.box.x + g.box.w - z.x) / cellW) * 4) / 4;
+        issues.push({ level: 'error', code: 'OUT_OF_BOUNDS', where: `${where} element "${el.id}"`, scene: sc.id, ids: [el.id], data: { frame: f, side: 'face', pos: { [el.id]: posOf[el.id] } }, message: `"${el.id}" (spans ${gridSpan(g.box)}) is in the bottom-right corner, where the narrator's face is shown (${gridSpan(PRESENTER[format].clear)}).`, fix: `At this width it must be centred at y ≤ ${maxY} or at x ≤ ${maxX} (every \`move\` target too); otherwise make it narrower (shorter text, size "s") or hide something to make room above.` });
       }
     }
     // Words alone only work as one big line. Several lines, or a small label, on an empty board reads as unfinished.
@@ -263,7 +274,7 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
         const ov = intersection(inset(placed[i].box, 4), inset(placed[j].box, 4));
         if (ov > 0) {
           const cell = Math.round(content.w / content.cols);
-          issues.push({ level: 'error', code: 'OVERLAP', where: `${where}`, scene: sc.id, ids: [placed[i].id, placed[j].id], message: `"${placed[i].id}" (spans ${gridSpan(placed[i].box)}) and "${placed[j].id}" (spans ${gridSpan(placed[j].box)}) overlap by ~${Math.round(ov)}px.`, fix: `Move them apart by at least ${Math.max(1, Math.ceil((ov + 24) / cell))} grid unit(s), use size "s", or hide one before showing the other.` });
+          issues.push({ level: 'error', code: 'OVERLAP', where: `${where}`, scene: sc.id, ids: [placed[i].id, placed[j].id], data: { frame: f, pos: { [placed[i].id]: posOf[placed[i].id], [placed[j].id]: posOf[placed[j].id] } }, message: `"${placed[i].id}" (spans ${gridSpan(placed[i].box)}) and "${placed[j].id}" (spans ${gridSpan(placed[j].box)}) overlap by ~${Math.round(ov)}px.`, fix: `Move them apart by at least ${Math.max(1, Math.ceil((ov + 24) / cell))} grid unit(s), use size "s", or hide one before showing the other.` });
         }
       }
     }
@@ -290,7 +301,8 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
       const fromRect = rectOf(a.from, st, elById);
       const toRect = rectOf(a.to, st, elById);
       if (!fromRect || !toRect) {
-        issues.push({ level: 'error', code: 'ARROW_DANGLING', where: `${where} arrow "${el.id}"`, message: `Arrow is visible while "${!fromRect ? a.from : a.to}" is not.`, fix: 'Show both endpoints before (or in the same step as) the arrow; hide the arrow when hiding an endpoint.' });
+        const missing = !fromRect ? a.from : a.to;
+        issues.push({ level: 'error', code: 'ARROW_DANGLING', where: `${where} arrow "${el.id}"`, scene: sc.id, ids: [el.id, missing], data: { frame: f, arrow: el.id, missing }, message: `Arrow is visible while "${missing}" is not.`, fix: 'Show both endpoints before (or in the same step as) the arrow; hide the arrow when hiding an endpoint.' });
         continue;
       }
       const g = arrowGeometry(fromRect, toRect, a.bend ?? 0);
@@ -376,24 +388,25 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
   for (const a of ps.actions) {
     const st = foldScene(ps, a.frame + 12);
     const sw = `${where} steps[${a.stepIndex}] (${a.do})`;
+    // `data.stepIndex` + `data.ids`: the auto-fix inserts the missing `show` right before that step.
     if (a.do === 'flow') {
       for (const id of a.path) {
         if (elById.has(id) && !st.els[id]?.visible) {
-          issues.push({ level: 'error', code: 'FLOW_HIDDEN', where: sw, message: `Flow travels over arrow "${id}" which is not visible yet.`, fix: `Show "${id}" at or before this step.` });
+          issues.push({ level: 'error', code: 'FLOW_HIDDEN', where: sw, scene: sc.id, ids: [id], data: { stepIndex: a.stepIndex, ids: [id] }, message: `Flow travels over arrow "${id}" which is not visible yet.`, fix: `Show "${id}" at or before this step.` });
         }
       }
     } else if (a.do === 'travel') {
       for (const id of [a.target!, a.to]) {
-        if (elById.has(id) && !st.els[id]?.visible) issues.push({ level: 'error', code: 'TARGET_HIDDEN', where: sw, message: `"${id}" must be visible for travel.`, fix: `Show "${id}" first.` });
+        if (elById.has(id) && !st.els[id]?.visible) issues.push({ level: 'error', code: 'TARGET_HIDDEN', where: sw, scene: sc.id, ids: [id], data: { stepIndex: a.stepIndex, ids: [id] }, message: `"${id}" must be visible for travel.`, fix: `Show "${id}" first.` });
       }
     } else if (['highlight', 'pulse', 'shake', 'mark', 'strike', 'set', 'reveal', 'move', 'span'].includes(a.do) && a.target && elById.has(a.target)) {
       if (!st.els[a.target]?.visible) {
-        issues.push({ level: 'error', code: 'TARGET_HIDDEN', where: sw, message: `"${a.target}" is not visible when "${a.do}" fires.`, fix: `Show "${a.target}" first.` });
+        issues.push({ level: 'error', code: 'TARGET_HIDDEN', where: sw, scene: sc.id, ids: [a.target], data: { stepIndex: a.stepIndex, ids: [a.target] }, message: `"${a.target}" is not visible when "${a.do}" fires.`, fix: `Show "${a.target}" first.` });
       }
     }
     if (a.do === 'focus') {
       for (const id of a.targets) {
-        if (elById.has(id) && !st.els[id]?.visible) issues.push({ level: 'error', code: 'TARGET_HIDDEN', where: sw, message: `Focus target "${id}" is not visible.` });
+        if (elById.has(id) && !st.els[id]?.visible) issues.push({ level: 'error', code: 'TARGET_HIDDEN', where: sw, scene: sc.id, ids: [id], data: { stepIndex: a.stepIndex, ids: [id] }, message: `Focus target "${id}" is not visible.` });
       }
     }
   }
@@ -474,7 +487,7 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
   const marks = [ps.narrationStart, ...events.filter((f) => f >= ps.narrationStart && f <= ps.narrationEnd), ps.narrationEnd];
   for (let i = 1; i < marks.length; i++) {
     const gap = (marks[i] - marks[i - 1]) / fps;
-    if (gap > 11) issues.push({ level: 'error', code: 'DEAD_AIR', where, message: `${gap.toFixed(1)}s with no visual change (${(marks[i - 1] / fps).toFixed(1)}s → ${(marks[i] / fps).toFixed(1)}s).`, fix: 'Show what the narrator is talking about in that stretch: a new element, a `flow` or a `reveal` on a cue. Use a highlight or pulse only when the words point at something already on screen. Splitting the narration also works.' });
+    if (gap > 11) issues.push({ level: 'error', code: 'DEAD_AIR', where, scene: sc.id, data: { from: marks[i - 1], to: marks[i] }, message: `${gap.toFixed(1)}s with no visual change (${(marks[i - 1] / fps).toFixed(1)}s → ${(marks[i] / fps).toFixed(1)}s).`, fix: 'Show what the narrator is talking about in that stretch: a new element, a `flow` or a `reveal` on a cue. Use a highlight or pulse only when the words point at something already on screen. Splitting the narration also works.' });
     else if (gap > 7) issues.push({ level: 'warn', code: 'SLOW_PACING', where, message: `${gap.toFixed(1)}s with no visual change (${(marks[i - 1] / fps).toFixed(1)}s → ${(marks[i] / fps).toFixed(1)}s).`, fix: 'Viewers drift after ~6s of a static frame; add a beat.' });
   }
   if (events.length && events[0] > ps.narrationStart + 2.5 * fps && !sc.continue) {

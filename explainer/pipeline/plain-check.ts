@@ -88,3 +88,13 @@ export const PLAIN_REWRITE = [
   '- Do not add facts, numbers or names that are not already in the script, and keep what stays true when you simplify. An everyday comparison is allowed; don\'t state invented details as fact.',
   '- Write natural spoken sentences, not fragments. Keep about the same total length by going deeper on the example, not by adding topics.',
 ].join('\n');
+
+/** The same review for intermediate and advanced videos: fix where the reader got lost, without dumbing the script down. */
+export const plainRewriteFor = (audience: string) => [
+  'CLARITY REVIEW. A reader from the intended audience heard this script and got lost at the places below. Rewrite those parts so this audience can follow them on first hearing, and change the boards to match.',
+  `- The audience: ${audience}`,
+  '- Keep the technical depth and the precise terms this audience expects. Fix confusion by ordering ideas better, defining a term specific to this topic once, or showing it on the board; not by replacing it with everyday words.',
+  '- Teach one idea. Cut whatever does not serve it. Never leave a question hanging or jump to a new subject.',
+  '- Do not add facts, numbers or names that are not already in the script.',
+  '- Write natural spoken sentences, not fragments. Keep about the same total length.',
+].join('\n');

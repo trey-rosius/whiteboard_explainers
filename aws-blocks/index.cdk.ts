@@ -10,6 +10,7 @@ import { Hosting, BlocksStack, BlocksPresets } from '@aws-blocks/blocks/cdk';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { cpSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { getStackName } from '@aws-blocks/blocks/scripts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -41,7 +42,11 @@ if (!sandboxMode) {
     removalPolicy: cdk.RemovalPolicy.RETAIN,
     lifecycleRules: [{ prefix: 'explainer/tts-cache/', expiration: cdk.Duration.days(90) }],
     // Browser uploads of narration takes (presigned, 15-minute, single-object PUTs).
-    cors: [{ allowedMethods: [s3.HttpMethods.PUT], allowedOrigins: ['*'], allowedHeaders: ['content-type'], maxAge: 3600 }],
+    cors: [
+      { allowedMethods: [s3.HttpMethods.PUT], allowedOrigins: ['*'], allowedHeaders: ['content-type'], maxAge: 3600 },
+      // The posting kit loads the finished video into the page so the phone's share sheet can hand it to TikTok, Instagram or YouTube.
+      { allowedMethods: [s3.HttpMethods.GET], allowedOrigins: ['https://studio.educloud.academy', 'http://localhost:5173'], maxAge: 3600 },
+    ],
   });
 
   // Icon packs are read from disk at runtime → ship the needed files as a layer (built at synth time).
@@ -59,6 +64,15 @@ if (!sandboxMode) {
     description: 'Icon packs for the explainer video pipeline',
   });
 
+  // ffmpeg (static Linux ARM64 build) for cleaning up recorded takes. Fetched into git-ignored build-temp/ on first deploy.
+  execFileSync(process.execPath, [join(__dirname, '..', 'scripts', 'fetch-ffmpeg.mjs')], { stdio: 'inherit' });
+  const ffmpegLayer = new lambda.LayerVersion(blocksStack, 'ExplainerFfmpegLayer', {
+    code: lambda.Code.fromAsset(join(__dirname, '..', 'build-temp', 'ffmpeg-layer')),
+    compatibleRuntimes: [lambda.Runtime.NODEJS_22_X],
+    compatibleArchitectures: [lambda.Architecture.ARM_64],
+    description: 'Static ffmpeg 7 (GPLv3, from ffmpeg-static) for noise removal on recorded narration',
+  });
+
   const pipelineFn = new NodejsFunction(blocksStack, 'ExplainerPipeline', {
     functionName: `${stackName}-explainer`,
     entry: join(explainerRoot, 'pipeline', 'durable-handler.ts'),
@@ -71,7 +85,7 @@ if (!sandboxMode) {
     // Deleting that version on deploy hangs the stack and strands the video, so versions are kept.
     currentVersionOptions: { removalPolicy: cdk.RemovalPolicy.RETAIN },
     durableConfig: { executionTimeout: cdk.Duration.days(14), retentionPeriod: cdk.Duration.days(14) },
-    layers: [iconLayer],
+    layers: [iconLayer, ffmpegLayer],
     projectRoot: join(__dirname, '..'),
     depsLockFilePath: join(__dirname, '..', 'package-lock.json'),
     environment: {
@@ -82,6 +96,7 @@ if (!sandboxMode) {
       BLOCKS_API_URL: blocksStack.apiUrl,
       PROGRESS_TOKEN_SECRET: 'video-explainer/progress-token',
       NODE_OPTIONS: '--enable-source-maps',
+      FFMPEG_PATH: '/opt/bin/ffmpeg',
     },
     bundling: {
       format: OutputFormat.ESM,
@@ -108,6 +123,12 @@ if (!sandboxMode) {
     resources: ['arn:aws:s3:::remotionlambda-*', 'arn:aws:s3:::remotionlambda-*/*'],
   }));
   pipelineFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['s3:ListAllMyBuckets'], resources: ['*'] }));
+  // Word timings for recorded takes (finds re-read sentences). Transcribe reads the take and writes its result with these
+  // same credentials, which the bucket grant above already covers.
+  pipelineFn.addToRolePolicy(new iam.PolicyStatement({
+    actions: ['transcribe:StartTranscriptionJob', 'transcribe:GetTranscriptionJob'],
+    resources: [`arn:aws:transcribe:${blocksStack.region}:${account}:transcription-job/*`],
+  }));
   pipelineFn.addToRolePolicy(new iam.PolicyStatement({
     actions: ['secretsmanager:GetSecretValue'],
     resources: [`arn:aws:secretsmanager:${cdk.Stack.of(blocksStack).region}:${account}:secret:video-explainer/progress-token-*`],
@@ -163,6 +184,15 @@ if (!sandboxMode) {
   blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
     actions: ['s3:PutObject'],
     resources: [bucket.arnForObjects('explainer/*/narration/*')],
+  }));
+  // Posting kit: writes a description and hashtags from the final script for videos that have none, and saves them.
+  blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['bedrock:InvokeModel'],
+    resources: [`arn:aws:bedrock:*:${account}:inference-profile/us.anthropic.claude-sonnet-4-6*`, 'arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-6*'],
+  }));
+  blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['s3:PutObject'],
+    resources: [bucket.arnForObjects('explainer/*/metadata.json')],
   }));
   // Script editor: saves the edited script (with a backup next to it) and refreshes the recording page's request.
   blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({

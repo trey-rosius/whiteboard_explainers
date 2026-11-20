@@ -17,6 +17,13 @@ visuals only ever show what is being said *right now*. Write for the ear, not th
 | 8 | **Trade-offs / gotcha** | What it costs, when it breaks, what pros watch for. | `bars`, `shake`, `note` |
 | 9 | **Recap + next** | 3–4 crisp takeaways, then a teaser. | stepwise `list`, `text` |
 
+A bug, attack or failure mode (IDOR, a race condition, a cache stampede), in one world (visual grammar §5) and 2–3 min:
+Hook with the character doing something ordinary → the bug happens, shown in the world (the real request, the row that
+should not have come back) → now name it → a real incident with its big number in `headline` text → where it ranks or
+why it matters (one line, one figure) → the fix in the same world (the exact line, e.g. the `WHERE user_id = …` clause,
+run the same request again, `mark check`) → the common wrong fix and why it fails (`strike` it, run the attack past it)
+→ back to the character, one line to remember.
+
 Shorts (9:16, 30–60 s): Title → a concrete example → how it works → the catch or payoff → one line to remember. Short boards, joined with `continue: true` while the picture carries on. Pick each visual by rules 22–25 in the skill. Concept videos use work, break, fix (rule 29), and benefit from 2–3 minutes: the part where it works is what makes the break matter.
 
 ## 2. House voice

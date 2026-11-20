@@ -412,3 +412,6 @@ export function wavDuration(b: Uint8Array): number | null {
   }
   return null;
 }
+
+/** Shown on every scene when clean-up (noise removal, speech-to-text) fails; the studio offers "Try again" instead of a re-record. */
+export const CLEANUP_UNAVAILABLE = 'Clean-up could not run: noise removal or speech-to-text failed. Press Try again in a few minutes. You do not need to record again.';

@@ -84,8 +84,7 @@ Every step has `at`: `"cue"` | `"cue+0.5"` | `"cue-0.3"` | `"start"` | `"end"` |
 
 ## Automatic behaviour (you don't specify these)
 
-- Sound design: pop on show, whoosh on flow, tick on highlight/reveal, ding on check, error tone on cross/warn,
-  thud on shake, swoosh on camera moves and title cards.
+- No sound effects: the voice carries the video (plus optional ducked music).
 - Scene fades (none between `continue` scenes), heading underline, captions synced to the voice word-by-word,
   music ducking, background grid drift.
 - Timing: 0.27 s lead-in before narration, 0.73 s tail after; cues fire 0.1 s before their word.

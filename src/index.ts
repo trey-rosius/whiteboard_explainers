@@ -6,15 +6,16 @@
  *                           (Blocks Realtime channel, with a polling fallback), then the finished video.
  */
 import './styles.css';
-import { explainer } from 'aws-blocks';
+import { explainer, calendar } from 'aws-blocks';
 import { THEME_IDS, THEME_META } from '../explainer/engine/theme-list';
 import { CAPTION_META, CAPTION_STYLES, captionFit, type CaptionChoice } from '../explainer/engine/caption-list';
+import { LEVELS, LEVEL_META, isLevel, type Level } from '../explainer/engine/levels';
 import { isSignedOutError, requireSignIn, signOut } from './signin';
 import { initRecorder, recorderView, stopRecorder, syncRecorder } from './recorder';
 import { attentionCount, calendarView, initCalendar, leaveCalendar, refreshAttention, syncCalendarRoute } from './calendar';
 import { html, render, nothing, type TemplateResult } from 'lit-html';
 import { unsafeSVG } from 'lit-html/directives/unsafe-svg.js';
-import { ArrowLeft, CalendarDays, Archive, AudioLines, Ban, CalendarPlus, Check, Clapperboard, ExternalLink, Globe, Plus, RotateCcw, ScanEye, Search, Sparkles, SquareTerminal, TriangleAlert, Webhook, X, LoaderCircle, Film, Trash2 } from 'lucide-static';
+import { ArrowLeft, CalendarDays, Archive, AudioLines, Ban, CalendarPlus, Check, Clapperboard, ExternalLink, Globe, Plus, RotateCcw, ScanEye, Search, Sparkles, SquareTerminal, TriangleAlert, Webhook, X, LoaderCircle, Film, Trash2, Send } from 'lucide-static';
 
 /** Inline Lucide icon (stroke = currentColor). */
 const icon = (svg: string, cls = 'w-5 h-5') => html`<span class="inline-flex shrink-0 ${cls} [&>svg]:w-full [&>svg]:h-full">${unsafeSVG(svg)}</span>`;
@@ -28,7 +29,7 @@ type Stage = 'queued' | 'preflight' | 'researching' | 'cancelled' | 'writing-scr
 interface PipelineEvent { at: string; stage: Stage; detail: string; pct?: number; errorKind?: string; retryable?: boolean }
 interface ResearchSummary { kind: string; angle: string; facts: number; degraded: boolean; provider: string; searches: number; reads: number; conflicts: number; sources: Array<{ id: number; title: string; url: string; publisher?: string; date?: string }> }
 interface JobStatus { stage: Stage; detail?: string; pct?: number; model?: string; queuePosition?: number; title?: string; seconds?: number; videoUrl?: string; posterUrl?: string; error?: string; errorKind?: string; retryable?: boolean; research?: ResearchSummary; metadataUrl?: string; narrationAttempt?: number; events?: PipelineEvent[]; updatedAt?: string }
-interface Job { archived?: boolean; jobId: string; topic: string; minutes: number; format: Format; theme: string; voiceName?: string; createdAt: string; state?: string; retriedAs?: string; retryOf?: string; status: JobStatus }
+interface Job { archived?: boolean; jobId: string; topic: string; minutes: number; format: Format; theme: string; level?: Level; voiceName?: string; createdAt: string; state?: string; retriedAs?: string; retryOf?: string; status: JobStatus }
 interface Voice { id: string; name: string; description?: string }
 interface Page { items: Job[]; page: number; pages: number; total: number; pageSize: number; queue?: { running: number; queued: number; max: number }; quota?: { used: number; limit: number; remaining: number } }
 
@@ -66,7 +67,7 @@ const STAGE_LABEL: Record<string, string> = {
 
 /** 9:16 "60s" aims at 55 s of narration so the ±10% length check keeps the short at or under a minute. */
 const SHORT_MIN = 0.92;
-const composer = { mode: 'single' as 'single' | 'batch', topic: '', topics: '', brief: '', showBrief: false, minutes: 2, format: '16:9' as Format, theme: 'auto', captions: 'auto' as CaptionChoice, voiceId: '' };
+const composer = { mode: 'single' as 'single' | 'batch', topic: '', topics: '', brief: '', showBrief: false, minutes: 2, format: '16:9' as Format, theme: 'auto', captions: 'auto' as CaptionChoice, level: (isLevel(localStorage.getItem('composer-level')) ? localStorage.getItem('composer-level') : 'beginner') as Level, voiceId: '' };
 /** Batch lines as the server will see them: "topic | notes", bullets stripped, blanks and duplicates dropped. */
 const batchLines = () => {
   const seen = new Set<string>();
@@ -126,6 +127,22 @@ function currentRoute() {
   if (job) return { view: 'job' as const, jobId: job };
   return params.get('view') === 'calendar' ? { view: 'calendar' as const } : { view: 'library' as const };
 }
+/**
+ * Opens this video's posting kit (captions, hashtags, share-to-app, posted checklist) as a post for right now.
+ * The same video always opens the same post, so ticks and edits are kept when you come back.
+ */
+let postingKitBusy = false;
+async function openPostingKit(j: { jobId: string; format: string }) {
+  if (postingKitBusy) return;
+  postingKitBusy = true; draw();
+  try {
+    const platforms = j.format === '9:16' ? ['tiktok', 'instagram', 'youtube-shorts'] : ['youtube'];
+    const r: any = await calendar.createMany({ items: [{ jobId: j.jobId, platforms, scheduledAt: new Date(Date.now() + 2 * 60_000).toISOString(), requestId: `post-now:${j.jobId}` }] });
+    navigate(`?view=calendar&post=${encodeURIComponent(r.results[0].postId)}`);
+  } catch (e: any) { if (live) live.error = e?.message ?? String(e); }
+  postingKitBusy = false; draw();
+}
+
 function navigate(url: string) {
   history.pushState({}, '', url);
   onRoute();
@@ -180,7 +197,7 @@ async function submit(e: Event) {
   const requestId = newRequestId();
   try {
     const self = composer.voiceId === 'self';
-    const shared = { brief: composer.brief.trim() || undefined, minutes: composer.minutes, format: composer.format, theme: composer.theme as any, captions: composer.captions, voiceId: self ? undefined : composer.voiceId || undefined, narration: self ? 'self' as const : undefined, requestId };
+    const shared = { brief: composer.brief.trim() || undefined, minutes: composer.minutes, format: composer.format, theme: composer.theme as any, captions: composer.captions, level: composer.level, voiceId: self ? undefined : composer.voiceId || undefined, narration: self ? 'self' as const : undefined, requestId };
     if (composer.mode === 'batch') {
       const r: any = await explainer.startBatch({ topics: batchTopics(), ...shared });
       const notes = [`Queued ${r.jobIds.length - (r.reused ?? 0)} video${r.jobIds.length === 1 ? '' : 's'}`];
@@ -491,6 +508,10 @@ function composerCard() {
           ${seg<number>(composer.format === '9:16' ? [{ value: 0.5, label: '30s' }, { value: SHORT_MIN, label: '60s' }, { value: 1.5, label: '90s' }, { value: 2, label: '2m' }, { value: 3, label: '3m' }] : [1, 2, 3, 5].map((m) => ({ value: m, label: `${m} min` })), composer.minutes, (v) => (composer.minutes = v))}
         </div>
         <div class="w-full sm:w-auto space-y-1.5">
+          <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Level</div>
+          ${seg<Level>(LEVELS.map((l) => ({ value: l, label: LEVEL_META[l].name, hint: LEVEL_META[l].who })), composer.level, (v) => { composer.level = v; localStorage.setItem('composer-level', v); })}
+        </div>
+        <div class="w-full sm:w-auto space-y-1.5">
           <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Voice</div>
           <select class="w-full sm:w-auto bg-black border border-zinc-800 rounded-xl px-3 py-2.5 sm:py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500" title=${voice?.description ?? ''}
             @change=${(e: Event) => { composer.voiceId = (e.target as HTMLSelectElement).value; draw(); }}>
@@ -576,7 +597,7 @@ function card(j: Job) {
       </div>
       <div class="p-2.5 sm:p-4 space-y-1">
         <div class="text-sm font-medium text-white line-clamp-2 group-hover:text-zinc-200">${s.title ?? j.topic}</div>
-        <div class="text-[11px] font-mono text-zinc-500 truncate">${ago(j.createdAt)}${j.voiceName ? ` · ${j.voiceName}` : ''}</div>
+        <div class="text-[11px] font-mono text-zinc-500 truncate">${ago(j.createdAt)}${j.voiceName ? ` · ${j.voiceName}` : ''}${j.level ? ` · ${LEVEL_META[j.level].name}` : ''}</div>
       </div>
     </button>
   `;
@@ -671,6 +692,7 @@ function jobHeader(j: Job, s: JobStatus, stage: Stage) {
         ${chip('Elapsed', elapsed(j.createdAt, doneAt))}
         ${chip('Model', s.model ?? 'claude-sonnet-4-6', true)}
         ${j.voiceName ? chip('Voice', j.voiceName.replace(/ \(.*\)$/, ''), true) : nothing}
+        ${chip('Level', LEVEL_META[j.level ?? 'beginner'].name, true)}
         ${isActive(stage) ? html`<button class="rounded-2xl bg-black border border-zinc-800 hover:border-rose-500/60 hover:text-rose-300 px-4 py-3 text-sm text-zinc-300 inline-flex items-center gap-2 transition disabled:opacity-50" ?disabled=${!!actionBusy}
             @click=${() => cancelJob(j.jobId)}>${icon(Ban, 'w-4 h-4')} ${actionBusy === 'cancel' ? 'Cancelling…' : 'Cancel'}</button>` : nothing}
         ${done ? html`<button class="rounded-2xl bg-white text-black hover:bg-zinc-200 px-4 py-3 text-sm font-semibold inline-flex items-center gap-2 transition" @click=${() => navigate(`${location.pathname}?view=calendar&schedule=${encodeURIComponent(j.jobId)}`)}>${icon(CalendarPlus, 'w-4 h-4')} Schedule</button>` : nothing}
@@ -818,7 +840,11 @@ function stepDetail(j: Job, s: JobStatus, st: StepDef, i: number, state: StepSta
           </div>
         </div>
         ${videoReady && (isPublish || st.id === 'render')
-          ? html`<a class="w-full sm:w-auto justify-center inline-flex items-center gap-2 rounded-xl bg-white text-black text-sm font-semibold px-4 py-3 sm:py-2.5 hover:bg-zinc-200 transition" href=${s.videoUrl} download="${j.jobId}.mp4" target="_blank" rel="noopener">${icon(Film, 'w-4 h-4')} Download MP4</a>`
+          ? html`<div class="w-full sm:w-auto flex flex-col sm:flex-row gap-2">
+              <button type="button" class="justify-center inline-flex items-center gap-2 rounded-xl bg-white text-black text-sm font-semibold px-4 py-3 sm:py-2.5 hover:bg-zinc-200 transition disabled:opacity-50" ?disabled=${postingKitBusy}
+                title="Captions for each platform, and on your phone, share straight into TikTok, Instagram or YouTube" @click=${() => openPostingKit(j)}>${icon(Send, 'w-4 h-4')} ${postingKitBusy ? 'Opening…' : 'Post it'}</button>
+              <a class="justify-center inline-flex items-center gap-2 rounded-xl border border-zinc-700 text-zinc-200 text-sm px-4 py-3 sm:py-2.5 hover:border-zinc-500 transition" href=${s.videoUrl} download="${j.jobId}.mp4" target="_blank" rel="noopener">${icon(Film, 'w-4 h-4')} Download MP4</a>
+            </div>`
           : nothing}
       </div>
       ${isPublish || st.id === 'render' ? player(j, s) : nothing}

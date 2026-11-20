@@ -25,7 +25,7 @@
     "deploy": "tsx --env-file=.env aws-blocks/scripts/deploy.ts",
     "destroy": "tsx aws-blocks/scripts/destroy.ts",
     "explainer": "tsx --env-file=.env explainer/cli/explainer.ts",
-    "explainer:test": "tsx --tsconfig explainer/tsconfig.json explainer/test/themes.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/recipes.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/hardening.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/title-and-notes.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/story.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/script-edit.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/emphasis.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/presenter.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/captions.ts && npm run -s explainer -- compile explainer/examples/database-sharding.json && tsx --tsconfig explainer/tsconfig.json explainer/test/smoke.tsx out/explainer/database-sharding/plan.json",
+    "explainer:test": "tsx --tsconfig explainer/tsconfig.json explainer/test/themes.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/recipes.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/hardening.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/autofix.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/title-and-notes.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/story.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/script-edit.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/emphasis.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/presenter.ts && tsx --tsconfig explainer/tsconfig.json explainer/test/captions.ts && npm run -s explainer -- compile explainer/examples/database-sharding.json && tsx --tsconfig explainer/tsconfig.json explainer/test/smoke.tsx out/explainer/database-sharding/plan.json",
     "prebuild": "blocks-generate-client && npm run build:css",
     "build:css": "tailwindcss -i src/tailwind.css -o src/styles.css --minify"
   },
@@ -38,6 +38,7 @@
     "@aws-sdk/client-s3": "^3.1161.0",
     "@aws-sdk/client-secrets-manager": "^3.1161.0",
     "@aws-sdk/client-ssm": "^3.1161.0",
+    "@aws-sdk/client-transcribe": "^3.1161.0",
     "@aws-sdk/lib-dynamodb": "^3.750.0",
     "@aws-sdk/s3-request-presigner": "^3.1161.0",
     "@aws/durable-execution-sdk-js": "^3.0.0",

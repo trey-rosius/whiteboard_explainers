@@ -18,7 +18,6 @@ import {
   type PlanElement,
   type PlanScene,
   type RenderPlan,
-  type SfxName,
 } from './plan';
 
 export interface SceneTiming {
@@ -139,7 +138,6 @@ export function compile(spec: VideoSpec, opts: CompileOptions = {}): { plan: Ren
       if (sc.icon && !icon) issues.push({ level: 'warn', code: 'ICON_UNKNOWN', where: `scene "${sc.id}"`, message: `Title icon "${sc.icon}" not found, so the title screen won't show it.` });
       const style = sc.titleStyle === 'hero' && !icon ? autoTitleStyle(sc.title, false) : sc.titleStyle ?? autoTitleStyle(sc.title, !!icon);
       base.title = { kicker: sc.kicker, title: sc.title, subtitle: sc.subtitle, style, icon };
-      base.sfx.push({ frame: 4, name: 'swoosh', volume: 0.35 });
       scenes.push(base);
       return;
     }
@@ -410,7 +408,6 @@ export function compile(spec: VideoSpec, opts: CompileOptions = {}): { plan: Ren
     base.durationInFrames = Math.max(base.durationInFrames, lastShow + MIN_READ_FRAMES, lastAny + MIN_SETTLE_FRAMES);
     base.elements = elements;
     base.actions = actions;
-    base.sfx = scheduleSfx(actions, byId);
     scenes.push(base);
   });
 
@@ -451,37 +448,6 @@ export function cueWordIndex(tokens: string[], idx: number): number {
 
 /** Closing brand card: long enough to read a URL, short enough that viewers don't swipe away early. */
 export const END_CARD_FRAMES = 105;
-
-function scheduleSfx(actions: PlanAction[], byId: Map<string, PlanElement>): PlanScene['sfx'] {
-  const out: PlanScene['sfx'] = [];
-  const add = (frame: number, name: SfxName, volume: number) => {
-    if (out.some((s) => Math.abs(s.frame - frame) < 5)) return;
-    out.push({ frame, name, volume });
-  };
-  for (const a of actions) {
-    switch (a.do) {
-      case 'show': {
-        const t = byId.get(a.target!);
-        if (t?.spec.type === 'arrow') break;
-        if (t?.spec.type === 'text' && t.spec.style === 'stamp') add(a.frame + 3, 'thud', 0.55);
-        else add(a.frame, 'pop', 0.32);
-        break;
-      }
-      case 'flow':
-      case 'travel': add(a.frame, 'whoosh', 0.3); break;
-      case 'span': add(a.frame, 'tick', 0.25); break;
-      case 'strike': add(a.frame, 'error', 0.3); break;
-      case 'mark': add(a.frame + 4, a.kind === 'check' ? 'ding' : 'error', a.kind === 'check' ? 0.35 : 0.3); break;
-      case 'shake': add(a.frame, 'thud', 0.42); break;
-      case 'focus':
-      case 'unfocus': add(a.frame, 'swoosh', 0.22); break;
-      case 'highlight': add(a.frame, 'tick', 0.25); break;
-      case 'reveal': add(a.frame, 'tick', 0.22); break;
-      default: break;
-    }
-  }
-  return out.sort((a, b) => a.frame - b.frame);
-}
 
 function chunkCaptions(words: Array<{ text: string; startFrame: number; endFrame: number }>, format: Format): CaptionChunk[] {
   const max = format === '9:16' ? 4 : 8;
