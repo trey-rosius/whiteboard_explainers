@@ -2090,6 +2090,13 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
         filename,
         contentType,
         previewUrl,
+        ...(updatedNode.kind === 'visual'
+          ? {
+              blendMode: updatedNode.config.blendMode ?? 'cutaway',
+              brollPlacement: updatedNode.config.brollPlacement ?? 'cutaway-beats',
+              sceneSlots: updatedNode.config.sceneSlots,
+            }
+          : {}),
         ...(updatedNode.kind === 'music' ? { enabled: true, level: updatedNode.config.level, musicKey: s3Key } : {}),
         ...(input?.promptUsed ? { generatedPrompt: input.promptUsed } : {}),
       },

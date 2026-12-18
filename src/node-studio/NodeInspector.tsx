@@ -500,7 +500,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                           onChange={(e) => {
                             const mode = e.target.value;
                             if (mode === 'textures') {
-                              onChangeNode({ ...node, provider: 'nano-banana-3', model: 'nano-banana-3', config: { ...node.config, mode: 'textures', blendMode: node.config.blendMode ?? 'backdrop' } });
+                              onChangeNode({ ...node, provider: 'nano-banana-3', model: 'nano-banana-3', config: { ...node.config, mode: 'textures', blendMode: node.config.blendMode ?? 'cutaway' } });
                             } else if (mode === 'b-roll') {
                               onChangeNode({ ...node, provider: 'omni-veo', model: 'veo-3-4k', config: { ...node.config, mode: 'b-roll', blendMode: node.config.blendMode ?? 'cutaway' } });
                             } else {
@@ -530,13 +530,47 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       <label className={labelCls}>Blend Mode (Board Safety)</label>
                       <select
                         className={inputCls}
-                        value={node.config.blendMode ?? (node.provider === 'omni-veo' ? 'cutaway' : 'backdrop')}
+                        value={node.config.blendMode ?? 'cutaway'}
                         onChange={(e) => patchConfig({ blendMode: e.target.value })}
                       >
-                        <option value="backdrop">Backdrop — dimmed/blurred plate behind boards & titles</option>
-                        <option value="cutaway">Cutaway — media/numbers/title slots only (boards untouched)</option>
+                        <option value="cutaway">Cutaway (Default) — full-opacity B-roll beats, clean theme boards</option>
+                        <option value="backdrop">Backdrop (Opt-in) — dimmed plate behind boards & titles</option>
                       </select>
                     </div>
+                    {(node.config.blendMode ?? 'cutaway') === 'cutaway' && (
+                      <div className="grid grid-cols-1 gap-2.5">
+                        <div>
+                          <label className={labelCls}>B-Roll Placement</label>
+                          <select
+                            className={inputCls}
+                            value={node.config.brollPlacement ?? 'cutaway-beats'}
+                            onChange={(e) => patchConfig({ brollPlacement: e.target.value })}
+                          >
+                            <option value="cutaway-beats">Cutaway Beats (Default) — 2–3 narrative beats (3.5s each)</option>
+                            <option value="opening-hook">Opening Hook — first 4s over hook narration</option>
+                            <option value="scene-slots">Scene Slots — pick exact scene numbers</option>
+                          </select>
+                        </div>
+                        {node.config.brollPlacement === 'scene-slots' && (
+                          <div>
+                            <label className={labelCls}>Scene Numbers (e.g. 1, 4)</label>
+                            <input
+                              type="text"
+                              className={inputCls}
+                              placeholder="1, 4"
+                              value={(node.config.sceneSlots ?? [1]).join(', ')}
+                              onChange={(e) => {
+                                const parsed = e.target.value
+                                  .split(/[,\s]+/)
+                                  .map((s) => parseInt(s, 10))
+                                  .filter((n) => Number.isInteger(n) && n >= 1 && n <= 50);
+                                patchConfig({ sceneSlots: parsed.length ? parsed : [1] });
+                              }}
+                            />
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <div>
                       <label className={labelCls}>Theme</label>
                       <select

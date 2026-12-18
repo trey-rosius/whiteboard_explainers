@@ -38,7 +38,7 @@ interface Vis {
  * `prev` is the scene before this one. In a story every scene cross-dissolves from it (`scene.dissolve`): the previous
  * scene, photo or board, keeps playing underneath for the first frames while the new one fades over it.
  */
-export const SceneView: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: number; showCaptions?: boolean; prev?: PlanScene }> = ({ plan, scene, frame, showCaptions = true, prev }) => {
+export const SceneView: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: number; globalFrame?: number; showCaptions?: boolean; prev?: PlanScene }> = ({ plan, scene, frame, globalFrame, showCaptions = true, prev }) => {
   const theme = THEMES[plan.theme];
   const dissolving = !!scene.dissolve && !!prev && frame < DISSOLVE;
   return (
@@ -48,6 +48,7 @@ export const SceneView: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: nu
       <AbsoluteFill style={{ opacity: dissolving ? easeInOutCubic(clamp01(frame / DISSOLVE)) : 1 }}>
         <SceneLayer plan={plan} scene={scene} frame={frame} theme={theme} />
       </AbsoluteFill>
+      <BrollCutawayOverlay plan={plan} globalFrame={globalFrame ?? frame} />
       {plan.brandKit ? <Img src={staticFile(plan.brandKit.mark)} style={{ position: 'absolute', ...(plan.format === '9:16' ? { left: 46, top: 58 } : { right: 48, top: 40 }), width: plan.format === '9:16' ? 132 : 118, opacity: 0.96 }} /> : null}
       {plan.brand ? (
         <div style={{ position: 'absolute', right: 44, top: 36, fontFamily: fonts.mono, fontWeight: 700, fontSize: 20, letterSpacing: '0.12em', color: theme.inkFaint }}>{plan.brand}</div>
@@ -55,6 +56,58 @@ export const SceneView: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: nu
       {showCaptions && plan.captions !== 'off' ? <Captions plan={plan} scene={scene} frame={frame} theme={theme} /> : null}
     </AbsoluteFill>
     </FormatContext.Provider>
+  );
+};
+
+/** Full-opacity B-roll video/image cutaway rendered above boards & below captions/eCA logo with 9-frame crossfade. */
+const BrollCutawayOverlay: React.FC<{ plan: RenderPlan; globalFrame: number }> = ({ plan, globalFrame }) => {
+  const list = plan.brollCutaways;
+  if (!list || list.length === 0) return null;
+  const active = list.find((c) => globalFrame >= c.startFrame && globalFrame < c.startFrame + c.durationInFrames);
+  if (!active) return null;
+
+  const localFrame = globalFrame - active.startFrame;
+  const fade = Math.max(1, active.fadeFrames ?? 9);
+  const fadeIn = easeInOutCubic(clamp01(localFrame / fade));
+  const fadeOut = easeInOutCubic(clamp01((active.durationInFrames - localFrame) / fade));
+  const opacity = fadeIn * fadeOut;
+  const mediaSrc = /^https?:\/\//.test(active.src) ? active.src : staticFile(active.src);
+  const imgScale = lerp(1, 1.05, clamp01(localFrame / Math.max(1, active.durationInFrames)));
+
+  return (
+    <AbsoluteFill style={{ opacity, background: '#000', overflow: 'hidden', pointerEvents: 'none' }}>
+      {active.type === 'video' ? (
+        <Loop durationInFrames={120}>
+          <OffthreadVideo
+            src={mediaSrc}
+            muted
+            startFrom={active.startFrom ?? 0}
+            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+          />
+        </Loop>
+      ) : (
+        <Img
+          src={mediaSrc}
+          style={{
+            width: '100%',
+            height: '100%',
+            objectFit: 'cover',
+            transform: `scale(${imgScale})`,
+          }}
+        />
+      )}
+      {/* Subtle bottom gradient scrim purely behind captions for legibility */}
+      <div
+        style={{
+          position: 'absolute',
+          left: 0,
+          right: 0,
+          bottom: 0,
+          height: '34%',
+          background: 'linear-gradient(to top, rgba(0,0,0,0.72) 0%, rgba(0,0,0,0.24) 55%, rgba(0,0,0,0) 100%)',
+        }}
+      />
+    </AbsoluteFill>
   );
 };
 

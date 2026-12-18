@@ -125,6 +125,20 @@ export interface PlanScene {
 
 export type SfxName = 'pop' | 'tick' | 'whoosh' | 'swoosh' | 'ding' | 'error' | 'thud';
 
+export interface BrollCutaway {
+  id: string;
+  src: string;
+  type: 'image' | 'video';
+  /** Global timeline frame where this full-opacity cutaway begins. */
+  startFrame: number;
+  /** Length of the cutaway window in frames. */
+  durationInFrames: number;
+  /** Source video frame offset so multiple cutaways show distinct parts of the clip. */
+  startFrom?: number;
+  /** Crossfade in/out duration in frames (default 9). */
+  fadeFrames?: number;
+}
+
 export interface RenderPlan {
   version: 1;
   id: string;
@@ -142,8 +156,10 @@ export interface RenderPlan {
   /** Frames of the closing card after the last scene (included in totalFrames). */
   endFrames?: number;
   music?: { src: string; volume: number };
-  /** Atmospheric background plate (image or muted video) rendered dimmed/blurred behind animated boards and titles. */
+  /** Opt-in atmospheric background plate (only when user explicitly chooses backdrop mode). */
   backdrop?: { src: string; type?: 'image' | 'video'; opacity?: number; blur?: number };
+  /** Full-opacity B-roll video/image cutaway windows rendered above boards and below captions/logo. */
+  brollCutaways?: BrollCutaway[];
   /** Story mode: the colour grade applied to every photo and clip. */
   grade?: 'warm' | 'neutral' | 'film';
   scenes: PlanScene[];

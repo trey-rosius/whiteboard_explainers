@@ -237,21 +237,77 @@ function buildMockGraph(jobId: string): StudioGraph {
   const injectedBackdrop = runB.outputs.render.data.injectedBackdrop as { src: string; opacity: number; blur: number } | null;
   const injectedVisuals = runB.outputs.render.data.injectedVisuals as Array<{ key: string; type: string; blendMode: string }>;
   assert.equal(injectedMusic?.key, musKey);
-  assert.ok(injectedBackdrop?.src, 'nano-banana-3 default blendMode="backdrop" should populate spec.backdrop');
+  assert.equal(injectedBackdrop, null, 'default visual blendMode="cutaway" must NOT set global backdrop');
   assert.equal(injectedVisuals.length, 1);
   assert.equal(injectedVisuals[0].key, visKey);
   assert.equal(injectedVisuals[0].type, 'image');
-  assert.equal(injectedVisuals[0].blendMode, 'backdrop');
+  assert.equal(injectedVisuals[0].blendMode, 'cutaway');
 
-  // Verify animated `board` scenes (elements + cue steps) were NEVER overwritten or replaced
+  // Verify animated `board` scenes (elements + cue steps) were NEVER overwritten and `brollCutaways` are emitted
   const planArt = runB.outputs.render.artifacts.find((a) => a.name === 'plan.json');
   assert.ok(planArt);
   const compiledPlan = JSON.parse(String(store.objects.get(planArt.key)?.body ?? '{}'));
   const boardScene = compiledPlan.scenes.find((s: any) => s.kind === 'board');
   assert.ok(boardScene, 'board scene must remain intact');
   assert.ok(boardScene.elements.length > 0 && boardScene.actions.length > 0, 'board elements and cue steps must never be overwritten');
-  assert.equal(compiledPlan.backdrop?.src, injectedBackdrop?.src);
-  pass('Phase 4 Ultra Bridge lifecycle: prompt -> awaiting-input -> attach asset -> cached upstream + backdrop/board safety verified');
+  assert.equal(compiledPlan.backdrop, undefined, 'global backdrop must NOT be set by default');
+  assert.ok(Array.isArray(compiledPlan.brollCutaways) && compiledPlan.brollCutaways.length >= 1, 'brollCutaways must be emitted for cutaway assets');
+  assert.equal(compiledPlan.brollCutaways[0].type, 'image');
+  assert.equal(compiledPlan.brollCutaways[0].startFrame, 0);
+
+  // Step D: Test omni-veo .mp4 B-roll with `scene-slots` -> full-opacity video cutaways, NO global backdrop
+  const veoKey = 'explainer/ex-ultra-bridge/nodes/visual/uploads/broll.mp4';
+  const veoGraph: StudioGraph = {
+    ...runB.graph,
+    nodes: runB.graph.nodes.map((n) =>
+      n.id === 'visual' && n.kind === 'visual'
+        ? {
+            ...n,
+            provider: 'omni-veo',
+            model: 'veo-3-4k',
+            config: {
+              ...n.config,
+              mode: 'b-roll',
+              brollPlacement: 'scene-slots',
+              sceneSlots: [1, 2],
+              uploadedAssetKey: veoKey,
+              uploadedFilename: 'broll.mp4',
+              uploadedContentType: 'video/mp4',
+            },
+          }
+        : n,
+    ),
+  };
+  const runVeo = await executeGraph(veoGraph, { mode: 'from-node', targetNodeId: 'visual', store });
+  assert.equal(runVeo.status, 'done');
+  const veoPlanArt = runVeo.outputs.render.artifacts.find((a) => a.name === 'plan.json');
+  assert.ok(veoPlanArt);
+  const veoPlan = JSON.parse(String(store.objects.get(veoPlanArt.key)?.body ?? '{}'));
+  assert.equal(veoPlan.backdrop, undefined, 'omni-veo B-roll must NOT set global backdrop');
+  assert.equal(veoPlan.brollCutaways?.length, 2, 'scene-slots [1, 2] should emit 2 cutaway windows');
+  assert.equal(veoPlan.brollCutaways[0].type, 'video');
+  assert.equal(veoPlan.brollCutaways[0].startFrom, 0);
+  assert.equal(veoPlan.brollCutaways[1].startFrom, 30);
+  assert.equal(veoPlan.brollCutaways[0].fadeFrames, 9);
+
+  // Step E: Opt-in `blendMode: 'backdrop'` populates global backdrop only when explicitly selected
+  const optInBackdropGraph: StudioGraph = {
+    ...runB.graph,
+    nodes: runB.graph.nodes.map((n) =>
+      n.id === 'visual' && n.kind === 'visual'
+        ? { ...n, config: { ...n.config, blendMode: 'backdrop' } }
+        : n,
+    ),
+  };
+  const runBackdrop = await executeGraph(optInBackdropGraph, { mode: 'from-node', targetNodeId: 'visual', store });
+  assert.equal(runBackdrop.status, 'done');
+  const bdPlanArt = runBackdrop.outputs.render.artifacts.find((a) => a.name === 'plan.json');
+  assert.ok(bdPlanArt);
+  const bdPlan = JSON.parse(String(store.objects.get(bdPlanArt.key)?.body ?? '{}'));
+  assert.ok(bdPlan.backdrop?.src, 'explicit opt-in blendMode="backdrop" should set plan.backdrop');
+  assert.equal(bdPlan.brollCutaways, undefined, 'opt-in backdrop should not emit cutaway overlays');
+
+  pass('Phase 4 Ultra Bridge + full-opacity B-roll cutaways (no global backdrop by default) verified');
 }
 
 console.log('studio-graph-executor: ok');

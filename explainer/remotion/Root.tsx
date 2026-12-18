@@ -11,13 +11,16 @@ import fallbackPlan from './defaultPlan.json';
 
 const src = (s: string) => (/^https?:\/\//.test(s) ? s : staticFile(s));
 
-const SceneSeq: React.FC<{ plan: RenderPlan; scene: PlanScene; prev?: PlanScene; next?: PlanScene }> = ({ plan, scene, prev, next }) => {
+/** The face circle shows on drawn scenes; talk scenes show the face full screen and source scenes cut away from it. */
+const circled = (s?: PlanScene) => !!s?.presenter && s.kind !== 'talk' && s.kind !== 'source';
+
+const SceneSeq: React.FC<{ plan: RenderPlan; scene: PlanScene; sceneStartFrame: number; prev?: PlanScene; next?: PlanScene }> = ({ plan, scene, sceneStartFrame, prev, next }) => {
   const frame = useCurrentFrame();
   return (
     <>
-      <SceneView plan={plan} scene={scene} frame={frame} />
+      <SceneView plan={plan} scene={scene} frame={frame} globalFrame={sceneStartFrame + frame} prev={prev} />
       {/* The face circle carries on from scene to scene; it only grows in or out where the scene before or after has none. */}
-      <Presenter plan={plan} scene={scene} frame={frame} theme={THEMES[plan.theme]} enter={!prev?.presenter} exit={!next?.presenter} />
+      {circled(scene) ? <Presenter plan={plan} scene={scene} frame={frame} theme={THEMES[plan.theme]} enter={!circled(prev)} exit={!circled(next)} /> : null}
       {scene.audio ? (
         <Sequence from={scene.audio.startFrame} layout="none">
           <Audio src={src(scene.audio.src)} />
@@ -58,12 +61,21 @@ export const ExplainerVideo: React.FC<{ plan: RenderPlan }> = ({ plan }) => {
     }
     return out;
   }, [plan]);
+  const sceneStarts = useMemo(() => {
+    const starts: number[] = [];
+    let acc = 0;
+    for (const sc of plan.scenes) {
+      starts.push(acc);
+      acc += sc.durationInFrames;
+    }
+    return starts;
+  }, [plan.scenes]);
   return (
     <AbsoluteFill style={{ background: THEMES[plan.theme].bg }}>
       <Series>
         {plan.scenes.map((sc, i) => (
           <Series.Sequence key={sc.id} durationInFrames={sc.durationInFrames}>
-            <SceneSeq plan={plan} scene={sc} prev={plan.scenes[i - 1]} next={plan.scenes[i + 1]} />
+            <SceneSeq plan={plan} scene={sc} sceneStartFrame={sceneStarts[i]} prev={plan.scenes[i - 1]} next={plan.scenes[i + 1]} />
           </Series.Sequence>
         ))}
         {plan.brandKit && plan.endFrames ? (

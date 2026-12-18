@@ -6,7 +6,7 @@
  */
 import { compile } from '../engine/compile';
 import { parseNarration } from '../engine/narration';
-import type { RenderPlan } from '../engine/plan';
+import type { BrollCutaway, RenderPlan } from '../engine/plan';
 import { sceneName, VideoSpec } from '../engine/schema';
 import type { JobLike, StudioNode, StudioNodeKind } from './schema';
 import type { GraphArtifactStore, NodeArtifactRef, NodeOutputRecord } from './store';
@@ -446,12 +446,131 @@ async function resolvePrompt(
   return synthesizeUltraPrompt(args);
 }
 
-const defaultVisualBlendMode = (provider: string, configured?: 'backdrop' | 'cutaway'): 'backdrop' | 'cutaway' =>
-  configured ?? (provider === 'omni-veo' ? 'cutaway' : 'backdrop');
+/** Default to full-opacity cutaway beats for all visual assets; backdrop is strictly opt-in. */
+const defaultVisualBlendMode = (_provider: string, configured?: 'backdrop' | 'cutaway'): 'backdrop' | 'cutaway' =>
+  configured ?? 'cutaway';
+
+type BrollPlacement = 'opening-hook' | 'cutaway-beats' | 'scene-slots';
+
+function buildBrollCutaways(
+  plan: RenderPlan,
+  cutawayAssets: Array<{
+    id: string;
+    src: string;
+    type: 'image' | 'video';
+    brollPlacement: BrollPlacement;
+    sceneSlots?: number[];
+  }>,
+): BrollCutaway[] {
+  if (cutawayAssets.length === 0 || plan.scenes.length === 0) return [];
+  const fps = plan.fps || 30;
+  const contentEnd = Math.max(0, plan.totalFrames - (plan.endFrames ?? 0));
+  if (contentEnd < fps) return [];
+
+  // Compute global start frame for each scene
+  const sceneStarts: number[] = [];
+  let cursor = 0;
+  for (const sc of plan.scenes) {
+    sceneStarts.push(cursor);
+    cursor += sc.durationInFrames;
+  }
+
+  const cutaways: BrollCutaway[] = [];
+  const clampWindow = (start: number, dur: number): { startFrame: number; durationInFrames: number } | null => {
+    const s = Math.max(0, Math.round(start));
+    const maxDur = contentEnd - s;
+    if (maxDur < Math.round(fps * 1.2)) return null;
+    return { startFrame: s, durationInFrames: Math.min(Math.round(dur), maxDur) };
+  };
+
+  // Group assets by placement so multiple assets in cutaway-beats alternate cleanly across beats
+  const beatAssets = cutawayAssets.filter((a) => a.brollPlacement === 'cutaway-beats');
+  const otherAssets = cutawayAssets.filter((a) => a.brollPlacement !== 'cutaway-beats');
+
+  if (beatAssets.length > 0) {
+    // Prefer video assets first for opening hook, then alternate with any secondary image/video asset
+    const ordered = [...beatAssets].sort((a, b) => (a.type === b.type ? 0 : a.type === 'video' ? -1 : 1));
+    const beats: Array<{ sceneIdx: number; durSec: number; startFrom: number }> = [
+      { sceneIdx: 0, durSec: 3.7, startFrom: 0 },
+    ];
+    if (plan.scenes.length >= 3) {
+      beats.push({ sceneIdx: Math.floor(plan.scenes.length / 2), durSec: 3.5, startFrom: 30 });
+    }
+    if (plan.scenes.length >= 6) {
+      const lateIdx = Math.min(plan.scenes.length - 1, Math.floor(plan.scenes.length * 0.75));
+      if (lateIdx !== beats[beats.length - 1].sceneIdx) {
+        beats.push({ sceneIdx: lateIdx, durSec: 3.2, startFrom: 60 });
+      }
+    }
+    beats.forEach((b, idx) => {
+      const asset = ordered[idx % ordered.length];
+      const sc = plan.scenes[b.sceneIdx];
+      const win = clampWindow(sceneStarts[b.sceneIdx], Math.min(Math.round(b.durSec * fps), sc.durationInFrames));
+      if (!win) return;
+      cutaways.push({
+        id: `${asset.id}-beat-${idx + 1}`,
+        src: asset.src,
+        type: asset.type,
+        startFrame: win.startFrame,
+        durationInFrames: win.durationInFrames,
+        ...(asset.type === 'video' ? { startFrom: b.startFrom } : {}),
+        fadeFrames: 9,
+      });
+    });
+  }
+
+  for (const asset of otherAssets) {
+    if (asset.brollPlacement === 'opening-hook') {
+      const firstDur = Math.min(Math.round(4.0 * fps), plan.scenes[0].durationInFrames);
+      const win = clampWindow(0, firstDur);
+      if (win) {
+        cutaways.push({
+          id: `${asset.id}-hook`,
+          src: asset.src,
+          type: asset.type,
+          startFrame: win.startFrame,
+          durationInFrames: win.durationInFrames,
+          ...(asset.type === 'video' ? { startFrom: 0 } : {}),
+          fadeFrames: 9,
+        });
+      }
+    } else if (asset.brollPlacement === 'scene-slots') {
+      const slots = (asset.sceneSlots && asset.sceneSlots.length > 0 ? asset.sceneSlots : [1])
+        .filter((n) => Number.isInteger(n) && n >= 1 && n <= plan.scenes.length);
+      slots.forEach((slotNum, idx) => {
+        const scIdx = slotNum - 1;
+        const sc = plan.scenes[scIdx];
+        const win = clampWindow(sceneStarts[scIdx], Math.min(Math.round(3.5 * fps), sc.durationInFrames));
+        if (!win) return;
+        cutaways.push({
+          id: `${asset.id}-slot-${slotNum}`,
+          src: asset.src,
+          type: asset.type,
+          startFrame: win.startFrame,
+          durationInFrames: win.durationInFrames,
+          ...(asset.type === 'video' ? { startFrom: (idx % 3) * 30 } : {}),
+          fadeFrames: 9,
+        });
+      });
+    }
+  }
+
+  // Sort chronologically and drop any overlapping windows
+  cutaways.sort((a, b) => a.startFrame - b.startFrame);
+  const nonOverlapping: BrollCutaway[] = [];
+  for (const c of cutaways) {
+    const prev = nonOverlapping[nonOverlapping.length - 1];
+    if (!prev || c.startFrame >= prev.startFrame + prev.durationInFrames) {
+      nonOverlapping.push(c);
+    }
+  }
+  return nonOverlapping;
+}
 
 const visualPassThroughExecutor: NodeExecutor<Extract<StudioNode, { kind: 'visual' }>> = {
   async execute(node, _upstream, ctx) {
     const blendMode = defaultVisualBlendMode(node.provider, node.config.blendMode);
+    const brollPlacement: BrollPlacement = node.config.brollPlacement ?? 'cutaway-beats';
     if (node.config.uploadedAssetKey) {
       const url = await ctx.store.getSignedArtifactUrl(node.config.uploadedAssetKey);
       const name = node.config.uploadedFilename ?? node.config.uploadedAssetKey.split('/').pop() ?? 'visual-asset';
@@ -462,12 +581,14 @@ const visualPassThroughExecutor: NodeExecutor<Extract<StudioNode, { kind: 'visua
           provider: node.provider,
           mode: node.config.mode,
           blendMode,
+          brollPlacement,
+          sceneSlots: node.config.sceneSlots,
           theme: node.config.theme,
           resolution: node.config.resolution,
           uploadedAssetKey: node.config.uploadedAssetKey,
           previewUrl: url,
           generatedPrompt: node.config.generatedPrompt ?? node.config.promptOverride ?? null,
-          assets: [{ key: node.config.uploadedAssetKey, name, contentType, url, blendMode }],
+          assets: [{ key: node.config.uploadedAssetKey, name, contentType, url, blendMode, brollPlacement }],
         },
         artifacts: [{ name, key: node.config.uploadedAssetKey, contentType, url }],
       };
@@ -639,14 +760,28 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
         : MUSIC_VOLUME_BY_LEVEL[(music?.data?.level as 'soft' | 'medium' | 'loud') ?? 'soft'] ?? 0.12;
 
     // Collect any uploaded visual assets (.png / .jpg / .mp4) from upstream visual node(s).
-    // Board scenes (elements + cue steps) are NEVER overwritten or replaced:
-    // - blendMode === 'backdrop' (default for nano-banana-3): sets dimmed/blurred `spec.backdrop` behind boards & titles.
-    // - blendMode === 'cutaway' (default for omni-veo): adds asset to `spec.assets` and attaches only to non-board slots (numbers/media).
-    const injectedVisuals: Array<{ id: string; key: string; type: 'image' | 'video'; width: number; height: number; src: string; blendMode: 'backdrop' | 'cutaway' }> = [];
+    // By default (blendMode === 'cutaway'), assets render as 100% opaque B-roll cutaways on timed beats
+    // while keeping native Remotion theme backgrounds 100% clean across all board scenes & the eCA outro.
+    // Global `backdrop` is strictly opt-in (only when user explicitly chooses blendMode === 'backdrop').
+    const injectedVisuals: Array<{
+      id: string;
+      key: string;
+      type: 'image' | 'video';
+      width: number;
+      height: number;
+      src: string;
+      blendMode: 'backdrop' | 'cutaway';
+      brollPlacement: BrollPlacement;
+      sceneSlots?: number[];
+    }> = [];
     let backdropPlate: { src: string; type: 'image' | 'video'; opacity: number; blur: number } | undefined;
 
     for (const v of visualNodes) {
       const blendMode = defaultVisualBlendMode(v.provider, v.data?.blendMode as 'backdrop' | 'cutaway' | undefined);
+      const brollPlacement = (v.data?.brollPlacement as BrollPlacement | undefined) ?? 'cutaway-beats';
+      const sceneSlots = Array.isArray(v.data?.sceneSlots)
+        ? (v.data.sceneSlots as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1)
+        : undefined;
       const arts = v.artifacts ?? [];
       for (let i = 0; i < arts.length; i++) {
         const a = arts[i];
@@ -662,6 +797,8 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
           height: isVert ? 1920 : 1080,
           src: srcUrl,
           blendMode,
+          brollPlacement,
+          sceneSlots,
         };
         injectedVisuals.push(assetEntry);
         if (blendMode === 'backdrop' && !backdropPlate) {
@@ -669,6 +806,7 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
         }
       }
     }
+    const cutawayAssets = injectedVisuals.filter((iv) => iv.blendMode === 'cutaway');
 
     const rawSpec = sb?.data?.spec;
     let plan: RenderPlan | null = null;
@@ -676,7 +814,7 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
 
     // If this job already has a timed, voiced `plan.r*.json` in S3 (Phase 1 finished video),
     // preserve its exact Young Jamal audio + word timings + animated boards, and layer on
-    // the Node Studio's uploaded backdrop / music / caption overrides!
+    // the Node Studio's uploaded B-roll cutaways / opt-in backdrop / music / caption overrides!
     const phase1 = !rawSpec || sb?.data?.fromPhase1Plan || sb?.data?.isMockSpec
       ? await readLatestPhase1Plan(ctx.store, ctx.jobId)
       : null;
@@ -689,21 +827,22 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
           return { ...sc, audio: { ...sc.audio, src: await refreshS3Url(ctx.store, sc.audio.src) } };
         }),
       );
+      const brollCutaways = buildBrollCutaways(existingPlan, cutawayAssets);
       plan = {
         ...existingPlan,
         scenes,
         ...(node.config.captions !== 'auto' ? { captions: node.config.captions } : {}),
         ...(musicUrl ? { music: { src: musicUrl, volume: musicVolume } } : existingPlan.music ? { music: existingPlan.music } : {}),
         ...(backdropPlate ? { backdrop: backdropPlate } : {}),
+        ...(brollCutaways.length > 0 ? { brollCutaways } : {}),
       };
     } else if (rawSpec) {
       const existingAssets = Array.isArray((rawSpec as any).assets) ? (rawSpec as any).assets : [];
-      const cutawayAssets = injectedVisuals.filter((iv) => iv.blendMode === 'cutaway');
       const mergedAssets = [
         ...existingAssets,
         ...injectedVisuals
           .filter((iv) => !existingAssets.some((ea: any) => ea.id === iv.id))
-          .map(({ blendMode: _bm, ...asset }) => asset),
+          .map(({ blendMode: _bm, brollPlacement: _bp, sceneSlots: _ss, ...asset }) => asset),
       ];
       // Cutaway clips only attach to `numbers` scenes missing a backdrop asset — never to `board` scenes!
       const rawScenes = Array.isArray((rawSpec as any).scenes) ? (rawSpec as any).scenes : [];
@@ -722,7 +861,11 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
         scenes,
       });
       const compiled = compile(parsedSpec);
-      plan = compiled.plan;
+      const brollCutaways = buildBrollCutaways(compiled.plan, cutawayAssets);
+      plan = {
+        ...compiled.plan,
+        ...(brollCutaways.length > 0 ? { brollCutaways } : {}),
+      };
       compileIssues = compiled.issues.map((i) => ({ code: i.code, message: i.message }));
     }
 
