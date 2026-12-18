@@ -64,7 +64,7 @@ import STORY_DESIGNED_EXAMPLE from '../examples/story-designed.json';
 import STORY_SPORTS_EXAMPLE from '../examples/story-sports.json';
 import { FACT_CHECK_SYSTEM, NUMBER_AUDIT, asList, auditProblems, shownOnScreen } from './fact-check';
 import { fixedScriptRule, scriptDrift, scriptWords } from './fixed-script';
-import { captureProofs, cleanProofSources, keepGivenQuotes, imageSize, proofRule, specSources, type CaptureResult, type ProofDoc, type ProofSourceInput } from './proof';
+import { captureProofs, cleanProofSources, keepGivenQuotes, imageSize, proofIds, proofRule, specSources, type CaptureResult, type ProofDoc, type ProofSourceInput } from './proof';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { keepNamesRule, missingNames, storyRules, PLAIN_AUDIT, PLAIN_CHECK_SYSTEM, PLAIN_REWRITE, PLAIN_REWRITE_FROM, plainProblems, plainRewriteFor, requiredNames } from './plain-check';
 
@@ -694,7 +694,27 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
         `Use "id": "${ep}" and "targetSeconds": ${targetSeconds}.`,
         input.narration === 'self' ? presenterNote(format) : '',
         input.script ? fixedScriptRule(input.script) : '',
-        proof ? proofRule(proof) : captureSources.length ? `Live website screenshots with zoomed & highlighted feature lines are attached in "sources":\n${captureSources.map((s, i) => `- source ${i} (${s.label}): ${(s.quotes ?? []).map((q) => `"${q}"`).join(' | ')}`).join('\n')}\nInclude 1–2 "source" scenes (using { "kind": "source", "narration": "...", "cards": [{ "source": 0, "quote": "<exact quote above>", "at": "<cue>" }] }) when the narration highlights those product features, mixed cleanly alongside your animated "board" scenes. Copy each "quote" verbatim from the list above.` : '',
+        proof ? proofRule(proof) : captureSources.length ? (() => {
+          const ids = proofIds(captureSources);
+          const list = captureSources.map((s, i) => {
+            const doc = proofDocs?.find((d) => d.id === ids[i]);
+            const foundQuotes = doc ? doc.shots.map((sh) => sh.quote).filter((q): q is string => Boolean(q)) : (s.quotes ?? []);
+            const quotesToUse = foundQuotes.length ? foundQuotes : (s.quotes ?? []);
+            return [
+              `- id ${JSON.stringify(ids[i])} · tag ${JSON.stringify(s.label)} · ${s.url ?? ''}`,
+              ...quotesToUse.map((q) => `    quote: ${JSON.stringify(q)}`),
+            ].join('\n');
+          }).join('\n');
+          return [
+            'LIVE WEBSITE SCREENSHOTS AVAILABLE:',
+            'You have real photographed screenshots of the product website ready in "sources" (do NOT write a "sources" array yourself — the pipeline attaches it).',
+            'Mix 1–2 `source` scenes alongside your animated `board` scenes whenever the narration highlights product features or social proof:',
+            '- `source` scene schema: { "id": "site-proof", "kind": "source", "narration": "...", "cards": [{ "source": "<exact id string below>", "quote": "<exact quote below or omit for top-of-page hero>", "at": "<cue>", "highlight": "<cue>" }] }',
+            '- IMPORTANT: "source" MUST be the exact string id from the list below (NEVER a number). Copy "quote" character for character from the list below (or omit "quote" to show the hero top of the page). Place the "highlight" cue right before the spoken words that mention that feature so the screenshot zooms in and highlights it.',
+            'Available site screenshots:',
+            list,
+          ].join('\n');
+        })() : '',
         input.script ? '' : 'Narration rules (script craft): complete sentences only, never fragments or colon-questions like "The cloud checks: still in range?"; every line said in full, never pointing at something the viewer was not shown or told about ("that padlock" → "the small padlock next to the web address at the top of your browser") and never giving a conclusion without the step that makes it follow ("your browser uses both" → how the two work together); specialist terms explained or replaced by plain words; numbers written as digits ("92%", "$1.4 million", "2023").',
         input.script || proof ? '' : 'The first scene is a title scene showing the video title, at most 44 characters. The title (spec "title" and the title scene) must say plainly what the viewer will learn, the way strong channels title videos: "How to stop SIM-swap wallet takeovers", "How multiplayer games keep players in sync", "What is quantization in AI models?", "Why Docker made such big changes", "MCP vs Code Mode: what actually changed?". Use a How to / How X does Y / What is / Why / X vs Y form. Never a bare label like "Fridge alerts on AWS, Azure & GCP". Its narration says ONLY that exact title — a single sentence, with NO second sentence and no follow-up hook ("Let\'s look at <title>." is also fine; any second sentence is stripped). Start the everyday back story in the next scene (the first board): the everyday problem the viewer lives with, in their own society, said plainly ("We live in Africa, where medicines are poorly regulated."), what people see every day (drugs sold on the side of the street, fake boxes even in pharmacies), why it happens (weak rules, no checks), and what it costs real people (they get worse, get complications, some die), so the viewer nods "yes, that is us". Then one turn sentence, "So let\'s look at a way to <solve it>.", and only then the solution. Speak as "we" and "you", not about a named character. Never open on a date, an institution, a statistic or a foreign news event; a real case comes later, as proof that this really happens. Not a question about the topic, not what the video will cover.',
         `${audienceNote(input.level)}${isLevel(input.level) && input.level !== 'beginner' ? ' This replaces the beginner audience in rule 16.' : ' (Unless the notes name another audience.)'} The research brief is written for specialists: take the facts from it, never its wording. It is a pantry, not a checklist: use only what serves the one idea this video teaches. If it has a REAL STORY, the opening moment can be that case, told with only the details the brief gives (rule 34); the illustrative character then carries each part of the solution (rule 35).`,
