@@ -27,9 +27,10 @@ import { applyScriptEdits, editableScenes, type SceneEdit } from '../explainer/e
 import { validate } from '../explainer/engine/validate';
 import { parseNarration } from '../explainer/engine/narration';
 import { GRADES } from '../explainer/engine/schema';
+import { getRenderProgress, renderMediaOnLambda, type AwsRegion } from '@remotion/lambda-client';
 import { defaultGraphForJob, StudioGraphSchema, type StudioGraph } from '../explainer/graph/schema';
-import { getSubgraphFromNode, topologicalLayers } from '../explainer/graph/dag';
-import { S3GraphArtifactStore } from '../explainer/graph/store';
+import { computeNodeCacheKey, getSubgraphFromNode, topologicalLayers } from '../explainer/graph/dag';
+import { nodeArtifactPrefix, S3GraphArtifactStore } from '../explainer/graph/store';
 import { executeGraph, type ExecuteGraphMode } from '../explainer/graph/executor';
 
 const cleanTheme = (v: unknown): ThemeChoice => (isThemeName(v) ? v : 'auto');
@@ -1713,6 +1714,19 @@ function graphStore() {
   return new S3GraphArtifactStore(s3Client, explainerResources().bucket);
 }
 
+/** Load Remotion Lambda coordinates from SSM (/video-explainer/remotion-*). */
+async function loadRemotionConfig() {
+  const res = await ssmClient.send(new GetParametersCommand({
+    Names: ['/video-explainer/remotion-function-name', '/video-explainer/remotion-serve-url', '/video-explainer/render-max-lambdas'],
+  }));
+  const map = new Map((res.Parameters ?? []).map((p) => [p.Name!.replace('/video-explainer/', ''), p.Value!]));
+  const functionName = map.get('remotion-function-name');
+  const serveUrl = map.get('remotion-serve-url');
+  const maxLambdas = Math.max(1, Number(map.get('render-max-lambdas')) || 150);
+  if (!functionName || !serveUrl) throw new Error('Remotion Lambda is not configured in SSM (/video-explainer/remotion-function-name & remotion-serve-url).');
+  return { functionName, serveUrl, maxLambdas };
+}
+
 /** Async SQS worker that executes a StudioGraph (`full`, `node`, or `from-node`) and streams live `node-status` events. */
 export const studioGraphRunner = new AsyncJob(scope, 'studio-graph-runner', {
   batchSize: 1,
@@ -1727,12 +1741,77 @@ export const studioGraphRunner = new AsyncJob(scope, 'studio-graph-runner', {
       graph = defaultGraphForJob(job);
       await store.writeGraph(job.jobId, graph);
     }
+    const region = (process.env.AWS_REGION || 'us-east-2') as AwsRegion;
+    const { bucket } = explainerResources();
+
     await executeGraph(graph, {
       mode: payload.mode,
       targetNodeId: payload.targetNodeId,
       force: payload.force,
       store,
       job,
+      delegates: {
+        runRemotionRender: async ({ node, plan, cacheKey }) => {
+          const { functionName, serveUrl, maxLambdas } = await loadRemotionConfig();
+          const width = Math.max(1, Math.min(150, maxLambdas));
+          const framesPerLambda = Math.max(120, Math.ceil(plan.totalFrames / width));
+          const videoKey = `${nodeArtifactPrefix(job.jobId, node.id, cacheKey)}/video.mp4`;
+          const planBuf = Buffer.from(JSON.stringify(plan, null, 2), 'utf8');
+          const planKey = await store.writeBinaryArtifact(job.jobId, node.id, cacheKey, 'plan.json', planBuf, 'application/json');
+
+          const started = await renderMediaOnLambda({
+            region,
+            functionName,
+            serveUrl,
+            composition: 'Explainer',
+            inputProps: { plan },
+            codec: node.config.codec === 'h265' ? 'h265' : 'h264',
+            imageFormat: 'jpeg',
+            jpegQuality: 92,
+            crf: 16,
+            framesPerLambda,
+            privacy: 'private',
+            outName: { bucketName: bucket, key: videoKey },
+            maxRetries: 2,
+          });
+
+          for (let poll = 0; poll < 120; poll++) {
+            await new Promise((r) => setTimeout(r, 5000));
+            const prog = await getRenderProgress({
+              renderId: started.renderId,
+              bucketName: started.bucketName,
+              functionName,
+              region,
+            });
+            if (prog.fatalErrorEncountered) {
+              throw new Error(`Remotion render failed: ${prog.errors?.[0]?.message ?? 'unknown error'}`);
+            }
+            if (prog.done) {
+              const videoUrl = await store.getSignedArtifactUrl(videoKey);
+              return {
+                data: {
+                  dryRun: false,
+                  renderId: started.renderId,
+                  videoKey,
+                  videoUrl,
+                  format: plan.format,
+                  fps: plan.fps,
+                  captions: plan.captions,
+                  totalFrames: plan.totalFrames,
+                  durationSec: Math.round(plan.totalFrames / plan.fps),
+                  hasBackdrop: Boolean(plan.backdrop?.src),
+                  hasMusic: Boolean(plan.music?.src),
+                },
+                artifacts: [
+                  { name: 'video.mp4', key: videoKey, contentType: 'video/mp4', url: videoUrl },
+                  { name: 'plan.json', key: planKey, contentType: 'application/json', bytes: planBuf.byteLength },
+                ],
+              };
+            }
+          }
+          throw new Error('Remotion render timed out after 10 minutes.');
+        },
+      },
       onEvent: async (ev) => {
         await explainerProgress.publish('nodeStatus', job.jobId, ev).catch(() => {});
       },
@@ -1843,5 +1922,199 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
     const job = await myJob(input?.jobId, await whoAmI(context));
     if (!job) throw userError('This video does not exist.', 404);
     return explainerProgress.getChannel('nodeStatus', job.jobId);
+  },
+
+  /** Synchronously synthesize a copy-ready Ultra prompt for a Visual / Music node and persist it to graph.json. */
+  async generateNodePrompt(input: { jobId: string; nodeId: string }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    const store = graphStore();
+    const { graph } = await loadOrCreateGraph(job);
+    const nodeId = String(input?.nodeId ?? '');
+    const target = graph.nodes.find((n) => n.id === nodeId);
+    if (!target) throw userError(`Unknown node "${nodeId}" in graph.`, 400);
+    if (target.kind !== 'visual' && target.kind !== 'music') {
+      throw userError(`Node "${nodeId}" (${target.kind}) does not generate Ultra prompts.`, 400);
+    }
+
+    // Ensure the node uses an Ultra prompt provider if it was still on a pass-through provider.
+    const nextGraph: StudioGraph = {
+      ...graph,
+      nodes: graph.nodes.map((n) => {
+        if (n.id !== nodeId) return n;
+        if (n.kind === 'visual' && !['nano-banana-3', 'omni-veo'].includes(n.provider)) {
+          const prov = n.config.mode === 'b-roll' ? 'omni-veo' : 'nano-banana-3';
+          return { ...n, provider: prov, model: prov === 'omni-veo' ? 'veo-3-4k' : 'nano-banana-3', config: { ...n.config, uploadedAssetKey: undefined } };
+        }
+        if (n.kind === 'music' && n.provider !== 'lyria-3') {
+          return { ...n, provider: 'lyria-3', model: 'lyria-3', config: { ...n.config, enabled: true, uploadedAssetKey: undefined, musicKey: undefined } };
+        }
+        if (n.kind === 'visual') return { ...n, config: { ...n.config, uploadedAssetKey: undefined } };
+        if (n.kind === 'music') return { ...n, config: { ...n.config, uploadedAssetKey: undefined, musicKey: undefined } };
+        return n;
+      }),
+    };
+
+    const result = await executeGraph(nextGraph, {
+      mode: 'node',
+      targetNodeId: nodeId,
+      force: true,
+      store,
+      job,
+      onEvent: async (ev) => {
+        await explainerProgress.publish('nodeStatus', job.jobId, ev).catch(() => {});
+      },
+    });
+    const out = result.outputs[nodeId];
+    const generatedPrompt = typeof out?.data?.generatedPrompt === 'string' ? out.data.generatedPrompt : '';
+    return {
+      ok: true as const,
+      nodeId,
+      generatedPrompt,
+      graph: result.graph,
+      node: result.graph.nodes.find((n) => n.id === nodeId),
+    };
+  },
+
+  /** Presigned S3 PUT URL for direct drag-and-drop uploads onto Visual / Music nodes. */
+  async createNodeUploadUrl(input: { jobId: string; nodeId: string; filename: string; contentType: string }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    const { graph } = await loadOrCreateGraph(job);
+    const nodeId = String(input?.nodeId ?? '');
+    if (!graph.nodes.some((n) => n.id === nodeId)) throw userError(`Unknown node "${nodeId}" in graph.`, 400);
+
+    const ALLOWED_NODE_MIME = new Set([
+      'image/png',
+      'image/jpeg',
+      'image/webp',
+      'video/mp4',
+      'video/webm',
+      'audio/wav',
+      'audio/mpeg',
+      'audio/mp4',
+    ]);
+    const rawMime = String(input?.contentType ?? '').split(';')[0].trim().toLowerCase();
+    const contentType = rawMime === 'audio/x-wav' ? 'audio/wav' : rawMime === 'audio/x-m4a' ? 'audio/mp4' : rawMime;
+    if (!ALLOWED_NODE_MIME.has(contentType)) {
+      throw userError(`Unsupported file type "${rawMime || 'unknown'}". Allowed: PNG, JPEG, WebP, MP4, WebM, WAV, MP3, M4A.`, 400);
+    }
+
+    const safeFilename = String(input?.filename ?? 'upload')
+      .replace(/[^a-zA-Z0-9._-]/g, '_')
+      .replace(/^\.+/, '')
+      .slice(0, 80) || 'upload';
+    const s3Key = `explainer/${job.jobId}/nodes/${nodeId}/uploads/${Date.now().toString(36)}-${safeFilename}`;
+    const { bucket } = explainerResources();
+    const uploadUrl = await getSignedUrl(
+      uploadClient,
+      new PutObjectCommand({ Bucket: bucket, Key: s3Key, ContentType: contentType }),
+      { expiresIn: 15 * 60 },
+    );
+    return { uploadUrl, s3Key, contentType, filename: safeFilename };
+  },
+
+  /** Attach an uploaded S3 asset to a Visual / Music node, cache its output.json, mark it done, and broadcast live nodeStatus. */
+  async attachNodeAsset(input: { jobId: string; nodeId: string; s3Key: string; filename: string; contentType: string; promptUsed?: string }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    const store = graphStore();
+    const { graph } = await loadOrCreateGraph(job);
+    const nodeId = String(input?.nodeId ?? '');
+    const existingNode = graph.nodes.find((n) => n.id === nodeId);
+    if (!existingNode) throw userError(`Unknown node "${nodeId}" in graph.`, 400);
+    if (existingNode.kind !== 'visual' && existingNode.kind !== 'music') {
+      throw userError(`Node "${nodeId}" (${existingNode.kind}) does not accept direct media uploads.`, 400);
+    }
+
+    const s3Key = String(input?.s3Key ?? '');
+    const expectedPrefix = `explainer/${job.jobId}/nodes/${nodeId}/uploads/`;
+    if (!s3Key.startsWith(expectedPrefix) || s3Key.includes('..')) {
+      throw userError('Invalid upload key for this node.', 400);
+    }
+
+    const filename = String(input?.filename ?? s3Key.split('/').pop() ?? 'asset').slice(0, 120);
+    const contentType = String(input?.contentType ?? 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const now = new Date().toISOString();
+
+    const updatedNode: StudioGraph['nodes'][number] =
+      existingNode.kind === 'visual'
+        ? {
+            ...existingNode,
+            status: 'done',
+            error: undefined,
+            updatedAt: now,
+            config: {
+              ...existingNode.config,
+              uploadedAssetKey: s3Key,
+              uploadedFilename: filename,
+              uploadedContentType: contentType,
+              ...(input?.promptUsed ? { generatedPrompt: input.promptUsed } : {}),
+            },
+          }
+        : {
+            ...existingNode,
+            status: 'done',
+            error: undefined,
+            updatedAt: now,
+            config: {
+              ...existingNode.config,
+              enabled: true,
+              musicKey: s3Key,
+              uploadedAssetKey: s3Key,
+              uploadedFilename: filename,
+              uploadedContentType: contentType,
+              ...(input?.promptUsed ? { generatedPrompt: input.promptUsed } : {}),
+            },
+          };
+
+    const upstreamHashes: Record<string, string> = {};
+    for (const edge of graph.edges) {
+      if (edge.to === nodeId) {
+        const parent = graph.nodes.find((n) => n.id === edge.from);
+        if (parent?.cacheKey) upstreamHashes[edge.from] = parent.cacheKey;
+      }
+    }
+    const cacheKey = computeNodeCacheKey(updatedNode, upstreamHashes);
+    const previewUrl = await store.getSignedArtifactUrl(s3Key);
+    const outputKey = await store.writeNodeOutput(job.jobId, nodeId, cacheKey, {
+      cacheKey,
+      nodeId,
+      kind: updatedNode.kind,
+      provider: updatedNode.provider,
+      model: updatedNode.model,
+      data: {
+        provider: updatedNode.provider,
+        uploadedAssetKey: s3Key,
+        filename,
+        contentType,
+        previewUrl,
+        ...(updatedNode.kind === 'music' ? { enabled: true, level: updatedNode.config.level, musicKey: s3Key } : {}),
+        ...(input?.promptUsed ? { generatedPrompt: input.promptUsed } : {}),
+      },
+      artifacts: [{ name: filename, key: s3Key, contentType, url: previewUrl }],
+      durationMs: 0,
+      createdAt: now,
+    });
+
+    const finalNode = { ...updatedNode, cacheKey, outputKey };
+    const nextGraph: StudioGraph = {
+      ...graph,
+      updatedAt: now,
+      nodes: graph.nodes.map((n) => (n.id === nodeId ? finalNode : n)),
+    };
+    await store.writeGraph(job.jobId, nextGraph);
+
+    await explainerProgress.publish('nodeStatus', job.jobId, {
+      type: 'node-status',
+      jobId: job.jobId,
+      nodeId,
+      status: 'done',
+      cacheKey,
+      outputKey,
+      at: now,
+    }).catch(() => {});
+
+    return { ok: true as const, graph: nextGraph, node: finalNode, previewUrl, outputKey };
   },
 }));

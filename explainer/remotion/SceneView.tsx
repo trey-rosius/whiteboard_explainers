@@ -3,7 +3,8 @@
  * That lets the same code drive the video, Studio, and the QA contact sheets.
  */
 import React, { createContext, useContext } from 'react';
-import { AbsoluteFill, Img, staticFile } from 'remotion';
+import { SourceView, TalkView } from './source';
+import { AbsoluteFill, Img, OffthreadVideo, staticFile } from 'remotion';
 import type { PlanElement, PlanScene, RenderPlan, SceneState } from '../engine/plan';
 import { effectiveSpec, foldScene } from '../engine/plan';
 import { CAPTION, CONTENT, HEADING, arrowEnd, arrowGeometry, footprint, groupRect, quadPoint, quadTangent, wrapText, textWidth, OVERLAY_TEXT, arrowLabelRect, arrowLabelSide, type Format, type Geometry, type Pt, type Rect } from '../engine/layout';
@@ -14,6 +15,7 @@ import { P, Strokes, roughPath } from './sketch';
 import { Background } from './backgrounds';
 import { TitleDesign } from './titlecards';
 import { Captions } from './captions';
+import { DISSOLVE, MediaView, NumbersView } from './media';
 import { clamp01, easeInOutCubic, easeOutCubic, fontVars, fonts, lerp, mixHex, prog, sp } from './anim';
 
 const FormatContext = createContext<Format>('16:9');
@@ -32,17 +34,19 @@ interface Vis {
   hl: { intensity: number; color: string; row?: number };
 }
 
-export const SceneView: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: number; showCaptions?: boolean }> = ({ plan, scene, frame, showCaptions = true }) => {
+/**
+ * `prev` is the scene before this one. In a story every scene cross-dissolves from it (`scene.dissolve`): the previous
+ * scene, photo or board, keeps playing underneath for the first frames while the new one fades over it.
+ */
+export const SceneView: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: number; showCaptions?: boolean; prev?: PlanScene }> = ({ plan, scene, frame, showCaptions = true, prev }) => {
   const theme = THEMES[plan.theme];
-  const fps = plan.fps;
-  const fadeIn = scene.fadeIn ? easeOutCubic(prog(frame, 0, 10)) : 1;
-  const fadeOut = scene.fadeOut ? 1 - prog(frame, scene.durationInFrames - 9, 9) : 1;
+  const dissolving = !!scene.dissolve && !!prev && frame < DISSOLVE;
   return (
     <FormatContext.Provider value={plan.format}>
     <AbsoluteFill style={{ overflow: 'hidden', ...fontVars(theme) }}>
-      <Background theme={theme} frame={frame} seed={plan.id} width={plan.width} height={plan.height} />
-      <AbsoluteFill style={{ opacity: fadeIn * fadeOut }}>
-        {scene.kind === 'title' ? (!scene.title?.style || scene.title.style === 'classic' ? <TitleCard plan={plan} scene={scene} frame={frame} theme={theme} /> : <TitleDesign plan={plan} scene={scene} frame={frame} theme={theme} />) : <Board plan={plan} scene={scene} frame={frame} theme={theme} />}
+      {dissolving ? <SceneLayer plan={plan} scene={prev!} frame={prev!.durationInFrames + frame} theme={theme} /> : null}
+      <AbsoluteFill style={{ opacity: dissolving ? easeInOutCubic(clamp01(frame / DISSOLVE)) : 1 }}>
+        <SceneLayer plan={plan} scene={scene} frame={frame} theme={theme} />
       </AbsoluteFill>
       {plan.brandKit ? <Img src={staticFile(plan.brandKit.mark)} style={{ position: 'absolute', ...(plan.format === '9:16' ? { left: 46, top: 58 } : { right: 48, top: 40 }), width: plan.format === '9:16' ? 132 : 118, opacity: 0.96 }} /> : null}
       {plan.brand ? (
@@ -51,6 +55,55 @@ export const SceneView: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: nu
       {showCaptions && plan.captions !== 'off' ? <Captions plan={plan} scene={scene} frame={frame} theme={theme} /> : null}
     </AbsoluteFill>
     </FormatContext.Provider>
+  );
+};
+
+/** One scene's own background and content, with its fade in and out; the piece a dissolve stacks two of. */
+const SceneLayer: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: number; theme: Theme }> = ({ plan, scene, frame, theme }) => {
+  const fadeIn = scene.fadeIn ? easeOutCubic(prog(frame, 0, 10)) : 1;
+  const fadeOut = scene.fadeOut ? 1 - prog(frame, scene.durationInFrames - 9, 9) : 1;
+  const picture = scene.kind === 'media' || scene.kind === 'numbers' || scene.kind === 'talk';
+  return (
+    <AbsoluteFill>
+      {picture ? <AbsoluteFill style={{ background: '#000' }} /> : <Background theme={theme} frame={frame} seed={plan.id} width={plan.width} height={plan.height} />}
+      {!picture && plan.backdrop?.src ? (
+        <AbsoluteFill style={{ overflow: 'hidden', pointerEvents: 'none' }}>
+          {plan.backdrop.type === 'video' ? (
+            <OffthreadVideo
+              src={/^https?:\/\//.test(plan.backdrop.src) ? plan.backdrop.src : staticFile(plan.backdrop.src)}
+              muted
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                opacity: plan.backdrop.opacity ?? 0.34,
+                filter: plan.backdrop.blur ? `blur(${plan.backdrop.blur}px)` : undefined,
+                transform: 'scale(1.04)',
+              }}
+            />
+          ) : (
+            <Img
+              src={/^https?:\/\//.test(plan.backdrop.src) ? plan.backdrop.src : staticFile(plan.backdrop.src)}
+              style={{
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+                opacity: plan.backdrop.opacity ?? 0.28,
+                filter: `blur(${plan.backdrop.blur ?? 6}px)`,
+                transform: 'scale(1.06)',
+              }}
+            />
+          )}
+        </AbsoluteFill>
+      ) : null}
+      <AbsoluteFill style={{ opacity: fadeIn * fadeOut }}>
+        {scene.kind === 'source' ? <SourceView plan={plan} scene={scene} frame={frame} theme={theme} />
+          : scene.kind === 'talk' ? <TalkView plan={plan} scene={scene} frame={frame} theme={theme} />
+          : scene.kind === 'media' ? <MediaView plan={plan} scene={scene} frame={frame} theme={theme} />
+          : scene.kind === 'numbers' ? <NumbersView plan={plan} scene={scene} frame={frame} theme={theme} />
+          : scene.kind === 'title' ? (!scene.title?.style || scene.title.style === 'classic' ? <TitleCard plan={plan} scene={scene} frame={frame} theme={theme} /> : <TitleDesign plan={plan} scene={scene} frame={frame} theme={theme} />) : <Board plan={plan} scene={scene} frame={frame} theme={theme} />}
+      </AbsoluteFill>
+    </AbsoluteFill>
   );
 };
 

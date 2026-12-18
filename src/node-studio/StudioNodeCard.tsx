@@ -14,6 +14,7 @@ export interface NodePreviewMedia {
   imageUrls?: string[];
   scenes?: Array<{ id: string; kind: string; title?: string }>;
   durationMs?: number;
+  generatedPrompt?: string;
 }
 
 export interface StudioNodeCardData extends Record<string, unknown> {
@@ -24,6 +25,7 @@ export interface StudioNodeCardData extends Record<string, unknown> {
   onDuplicateNode: (nodeId: string) => void;
   onDeleteNode: (nodeId: string) => void;
   onQuickSwapProvider: (nodeId: string, provider: string, model: string) => void;
+  onUploadAsset: (nodeId: string, file: File) => Promise<void>;
   onOpenRecorder: () => void;
 }
 
@@ -150,6 +152,124 @@ const InlineAudioPreview: React.FC<{
   );
 };
 
+const UltraPromptAndDropZone: React.FC<{
+  kind: 'visual' | 'music';
+  prompt?: string;
+  hasAsset: boolean;
+  accept: string;
+  dropLabel: string;
+  onUpload: (file: File) => Promise<void>;
+}> = ({ kind, prompt, hasAsset, accept, dropLabel, onUpload }) => {
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [dragging, setDragging] = useState(false);
+  const [uploading, setUploading] = useState(false);
+
+  const handleCopy = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!prompt) return;
+    navigator.clipboard?.writeText(prompt).catch(() => {});
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1800);
+  };
+
+  const handleFile = async (file: File | undefined) => {
+    if (!file) return;
+    setUploading(true);
+    try {
+      await onUpload(file);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  return (
+    <div className="nodrag nopan space-y-2" onClick={(e) => e.stopPropagation()}>
+      <input
+        ref={fileRef}
+        type="file"
+        accept={accept}
+        className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          handleFile(f);
+        }}
+      />
+
+      {prompt && (
+        <div className="rounded-xl border border-zinc-800 bg-black/75 p-2 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[9px] font-mono uppercase tracking-wider text-zinc-500">
+              {kind === 'music' ? 'Lyria 3 Prompt' : 'Ultra Visual Prompt'}
+            </span>
+            <button
+              type="button"
+              onClick={handleCopy}
+              className="nodrag nopan px-2 py-0.5 rounded-md bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-sky-300 transition"
+            >
+              {copied ? '✓ Copied!' : 'Copy Prompt'}
+            </button>
+          </div>
+          <p className="nodrag nopan nowheel text-[10px] text-zinc-300 line-clamp-2 leading-relaxed select-text">
+            {prompt}
+          </p>
+        </div>
+      )}
+
+      {hasAsset ? (
+        <div className="flex items-center justify-end gap-1.5">
+          <button
+            type="button"
+            disabled={uploading}
+            onClick={() => fileRef.current?.click()}
+            className="nodrag nopan px-2.5 py-1 rounded-lg bg-zinc-900 hover:bg-zinc-800 border border-zinc-700 text-[10px] font-mono text-zinc-200 transition disabled:opacity-50"
+          >
+            {uploading ? 'Uploading…' : '↻ Replace Asset'}
+          </button>
+        </div>
+      ) : (
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => fileRef.current?.click()}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              fileRef.current?.click();
+            }
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setDragging(true);
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setDragging(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setDragging(false);
+            handleFile(e.dataTransfer.files?.[0]);
+          }}
+          className={`nodrag nopan rounded-xl border border-dashed px-3 py-2.5 text-center cursor-pointer transition ${
+            dragging
+              ? 'border-[#FF7A18] bg-[#FF7A18]/15 text-orange-100'
+              : 'border-zinc-700 hover:border-zinc-500 bg-black/50 text-zinc-400 hover:text-zinc-200'
+          }`}
+        >
+          <div className="text-[11px] font-mono">
+            {uploading ? '⏳ Uploading to S3…' : dropLabel}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const StudioNodeCard: React.FC<NodeProps> = React.memo(({ data, selected }) => {
   const {
     node,
@@ -159,6 +279,7 @@ export const StudioNodeCard: React.FC<NodeProps> = React.memo(({ data, selected 
     onDuplicateNode,
     onDeleteNode,
     onQuickSwapProvider,
+    onUploadAsset,
     onOpenRecorder,
   } = data as unknown as StudioNodeCardData;
 
@@ -413,46 +534,84 @@ export const StudioNodeCard: React.FC<NodeProps> = React.memo(({ data, selected 
         )}
 
         {node.kind === 'music' && (
-          <InlineAudioPreview
-            audioUrl={preview?.audioUrl}
-            accent="#34D399"
-            subtitle={node.config.enabled ? `${node.config.level} · ${node.config.prompt?.slice(0, 22) ?? 'ambient'}` : 'Disabled'}
-          />
+          <div className="space-y-2">
+            <InlineAudioPreview
+              audioUrl={preview?.audioUrl}
+              accent="#34D399"
+              subtitle={
+                node.config.uploadedFilename
+                  ? node.config.uploadedFilename
+                  : node.config.enabled
+                  ? `${node.config.level} · ${node.config.prompt?.slice(0, 22) ?? 'ambient'}`
+                  : 'Disabled'
+              }
+            />
+            {(node.provider === 'lyria-3' || node.provider === 'upload') && (
+              <UltraPromptAndDropZone
+                kind="music"
+                prompt={preview?.generatedPrompt ?? node.config.generatedPrompt ?? node.config.prompt}
+                hasAsset={Boolean(preview?.audioUrl || node.config.uploadedAssetKey)}
+                accept="audio/wav,audio/mpeg,audio/mp4,video/mp4,.wav,.mp3,.m4a,.mp4"
+                dropLabel="Drop .wav / .mp3 / .mp4 or click to upload"
+                onUpload={(file) => onUploadAsset(node.id, file)}
+              />
+            )}
+          </div>
         )}
 
         {node.kind === 'visual' && (
-          <div className="rounded-xl border border-zinc-800/80 bg-black/50 p-2 space-y-1.5">
-            {preview?.imageUrls && preview.imageUrls.length > 0 ? (
-              <div className="grid grid-cols-3 gap-1.5">
-                {preview.imageUrls.slice(0, 3).map((url, idx) => (
-                  <img
-                    key={idx}
-                    src={url}
-                    alt=""
-                    className="w-full aspect-video object-cover rounded-lg border border-zinc-800"
-                  />
-                ))}
+          <div className="space-y-2">
+            <div className="rounded-xl border border-zinc-800/80 bg-black/50 p-2 space-y-1.5">
+              {preview?.videoUrl ? (
+                <video
+                  controls
+                  muted
+                  loop
+                  src={preview.videoUrl}
+                  className="nodrag nopan w-full max-h-36 rounded-lg border border-zinc-800 bg-black object-cover"
+                />
+              ) : preview?.imageUrls && preview.imageUrls.length > 0 ? (
+                <div className={preview.imageUrls.length === 1 ? '' : 'grid grid-cols-3 gap-1.5'}>
+                  {preview.imageUrls.slice(0, 3).map((url, idx) => (
+                    <img
+                      key={idx}
+                      src={url}
+                      alt=""
+                      className="w-full max-h-36 aspect-video object-cover rounded-lg border border-zinc-800"
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-1.5">
+                  {[0, 1, 2].map((i) => (
+                    <div
+                      key={i}
+                      className="aspect-video rounded-lg border border-zinc-800/90 bg-gradient-to-br from-cyan-500/15 via-zinc-900 to-indigo-500/15 flex items-center justify-center text-[9px] font-mono text-cyan-300/80"
+                    >
+                      {node.provider === 'nano-banana-3'
+                        ? `TEX ${i + 1}`
+                        : node.provider === 'omni-veo'
+                        ? `4K ${i + 1}`
+                        : `DSL ${i + 1}`}
+                    </div>
+                  ))}
+                </div>
+              )}
+              <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400">
+                <span className="truncate">{node.config.uploadedFilename ?? node.config.mode}</span>
+                <span className="shrink-0">{node.config.resolution} · {node.config.theme}</span>
               </div>
-            ) : (
-              <div className="grid grid-cols-3 gap-1.5">
-                {[0, 1, 2].map((i) => (
-                  <div
-                    key={i}
-                    className="aspect-video rounded-lg border border-zinc-800/90 bg-gradient-to-br from-cyan-500/15 via-zinc-900 to-indigo-500/15 flex items-center justify-center text-[9px] font-mono text-cyan-300/80"
-                  >
-                    {node.provider === 'nano-banana-3'
-                      ? `TEX ${i + 1}`
-                      : node.provider === 'omni-veo'
-                      ? `4K ${i + 1}`
-                      : `DSL ${i + 1}`}
-                  </div>
-                ))}
-              </div>
-            )}
-            <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400">
-              <span>{node.config.mode}</span>
-              <span>{node.config.resolution} · {node.config.theme}</span>
             </div>
+            {(node.provider === 'nano-banana-3' || node.provider === 'omni-veo' || node.provider === 'upload') && (
+              <UltraPromptAndDropZone
+                kind="visual"
+                prompt={preview?.generatedPrompt ?? node.config.generatedPrompt ?? node.config.promptOverride}
+                hasAsset={Boolean(preview?.videoUrl || preview?.imageUrls?.length || node.config.uploadedAssetKey)}
+                accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,.png,.jpg,.jpeg,.webp,.mp4,.webm"
+                dropLabel="Drop .png / .mp4 or click to upload"
+                onUpload={(file) => onUploadAsset(node.id, file)}
+              />
+            )}
           </div>
         )}
 

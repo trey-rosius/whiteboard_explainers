@@ -72,7 +72,26 @@ async function resolveUpstream(
   };
 
   for (const pid of directParents) {
-    const rec = await loadRecord(pid);
+    let rec = await loadRecord(pid);
+    if (!rec) {
+      const parentNode = byId.get(pid);
+      // Legacy jobs opened in Node Studio mark already-finished nodes as `done` without node-level cache files yet.
+      // Synthesize a lightweight upstream context record from the node's config so single-node runs work immediately.
+      if (parentNode?.status === 'done') {
+        const fallbackKey = computeNodeCacheKey(parentNode, {});
+        rec = {
+          cacheKey: fallbackKey,
+          nodeId: parentNode.id,
+          kind: parentNode.kind,
+          provider: parentNode.provider,
+          model: parentNode.model,
+          data: { ...(parentNode.config as Record<string, unknown>) },
+          artifacts: [],
+          durationMs: 0,
+          createdAt: parentNode.updatedAt ?? new Date().toISOString(),
+        };
+      }
+    }
     if (!rec) {
       throw new Error(
         `Cannot execute node "${nodeId}": upstream dependency "${pid}" has no cached output yet. Run "${pid}" or the full graph first.`,
@@ -223,6 +242,9 @@ export async function executeGraph(
           };
 
           if (res.status === 'awaiting-input') {
+            if (typeof res.data.generatedPrompt === 'string' && (node.kind === 'visual' || node.kind === 'music')) {
+              node.config = { ...node.config, generatedPrompt: res.data.generatedPrompt };
+            }
             const outputKey = await store.writeNodeOutput(graph.jobId, node.id, cacheKey, record);
             outputs[node.id] = record;
             pausedNodeIds.push(node.id);

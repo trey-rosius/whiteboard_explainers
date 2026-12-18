@@ -170,23 +170,88 @@ function buildMockGraph(jobId: string): StudioGraph {
   pass('mode="node" fails cleanly with clear error when upstream output is missing');
 }
 
-// ─── Test 6: Phase 4 stub adapters (nano-banana-3, omni-veo, lyria-3) execute cleanly ───
+// ─── Test 6: Phase 4 Ultra Bridge lifecycle (prompt -> awaiting-input -> attach -> render) ───
 {
   const store = new InMemoryGraphArtifactStore();
-  const base = buildMockGraph('ex-stubs');
-  const stubGraph: StudioGraph = {
+  const base = buildMockGraph('ex-ultra-bridge');
+  const ultraGraph: StudioGraph = {
     ...base,
     nodes: base.nodes.map((n) => {
-      if (n.id === 'visual') return { ...n, provider: 'nano-banana-3', model: 'nano-banana-3' };
-      if (n.id === 'music') return { ...n, provider: 'lyria-3', model: 'lyria-3' };
+      if (n.id === 'visual' && n.kind === 'visual') {
+        return { ...n, provider: 'nano-banana-3', model: 'nano-banana-3', config: { ...n.config, mode: 'textures' as const } };
+      }
+      if (n.id === 'music' && n.kind === 'music') {
+        return { ...n, provider: 'lyria-3', model: 'lyria-3', config: { ...n.config, enabled: true, level: 'medium' as const } };
+      }
       return n;
     }),
   };
-  const res = await executeGraph(stubGraph, { mode: 'full', store });
-  assert.equal(res.status, 'done');
-  assert.equal(res.outputs.visual.data.stub, true);
-  assert.equal(res.outputs.music.data.stub, true);
-  pass('Phase 4 placeholder stubs (nano-banana-3, lyria-3) execute cleanly in the DAG');
+
+  // Step A: Run full graph -> nano-banana-3 & lyria-3 synthesize prompts and pause in awaiting-input
+  const runA = await executeGraph(ultraGraph, { mode: 'full', store });
+  assert.equal(runA.status, 'awaiting-input');
+  assert.deepEqual([...runA.pausedNodeIds].sort(), ['music', 'visual']);
+  assert.equal(runA.graph.nodes.find((n) => n.id === 'voice')?.status, 'done');
+  assert.equal(runA.graph.nodes.find((n) => n.id === 'render')?.status, 'idle');
+
+  const visualPrompt = String(runA.outputs.visual.data.generatedPrompt ?? '');
+  const musicPrompt = String(runA.outputs.music.data.generatedPrompt ?? '');
+  assert.match(visualPrompt, /9:16/i);
+  assert.match(visualPrompt, /no embedded text/i);
+  assert.match(musicPrompt, /instrumental only/i);
+  assert.equal(runA.outputs.visual.data.awaitingUpload, true);
+  assert.equal(runA.outputs.music.data.awaitingUpload, true);
+
+  // Step B: Simulate user dropping generated Ultra assets onto visual (.png) and music (.wav)
+  const visKey = 'explainer/ex-ultra-bridge/nodes/visual/uploads/plate.png';
+  const musKey = 'explainer/ex-ultra-bridge/nodes/music/uploads/bed.wav';
+  const attachedGraph: StudioGraph = {
+    ...runA.graph,
+    nodes: runA.graph.nodes.map((n) => {
+      if (n.id === 'visual' && n.kind === 'visual') {
+        return {
+          ...n,
+          config: { ...n.config, uploadedAssetKey: visKey, uploadedFilename: 'plate.png', uploadedContentType: 'image/png' },
+        };
+      }
+      if (n.id === 'music' && n.kind === 'music') {
+        return {
+          ...n,
+          config: { ...n.config, uploadedAssetKey: musKey, uploadedFilename: 'bed.wav', uploadedContentType: 'audio/wav' },
+        };
+      }
+      return n;
+    }),
+  };
+
+  // Step C: Re-run graph -> upstream source/script/storyboard/voice hit cache; visual, music & render execute with injected assets!
+  const runB = await executeGraph(attachedGraph, { mode: 'full', store });
+  assert.equal(runB.status, 'done');
+  assert.deepEqual([...runB.cachedNodeIds].sort(), ['script', 'source', 'storyboard', 'voice']);
+  assert.deepEqual([...runB.executedNodeIds].sort(), ['music', 'render', 'visual']);
+  assert.equal(runB.graph.nodes.find((n) => n.id === 'visual')?.status, 'done');
+  assert.equal(runB.graph.nodes.find((n) => n.id === 'music')?.status, 'done');
+  assert.equal(runB.graph.nodes.find((n) => n.id === 'render')?.status, 'done');
+
+  const injectedMusic = runB.outputs.render.data.injectedMusic as { key: string; volume: number } | null;
+  const injectedBackdrop = runB.outputs.render.data.injectedBackdrop as { src: string; opacity: number; blur: number } | null;
+  const injectedVisuals = runB.outputs.render.data.injectedVisuals as Array<{ key: string; type: string; blendMode: string }>;
+  assert.equal(injectedMusic?.key, musKey);
+  assert.ok(injectedBackdrop?.src, 'nano-banana-3 default blendMode="backdrop" should populate spec.backdrop');
+  assert.equal(injectedVisuals.length, 1);
+  assert.equal(injectedVisuals[0].key, visKey);
+  assert.equal(injectedVisuals[0].type, 'image');
+  assert.equal(injectedVisuals[0].blendMode, 'backdrop');
+
+  // Verify animated `board` scenes (elements + cue steps) were NEVER overwritten or replaced
+  const planArt = runB.outputs.render.artifacts.find((a) => a.name === 'plan.json');
+  assert.ok(planArt);
+  const compiledPlan = JSON.parse(String(store.objects.get(planArt.key)?.body ?? '{}'));
+  const boardScene = compiledPlan.scenes.find((s: any) => s.kind === 'board');
+  assert.ok(boardScene, 'board scene must remain intact');
+  assert.ok(boardScene.elements.length > 0 && boardScene.actions.length > 0, 'board elements and cue steps must never be overwritten');
+  assert.equal(compiledPlan.backdrop?.src, injectedBackdrop?.src);
+  pass('Phase 4 Ultra Bridge lifecycle: prompt -> awaiting-input -> attach asset -> cached upstream + backdrop/board safety verified');
 }
 
 console.log('studio-graph-executor: ok');

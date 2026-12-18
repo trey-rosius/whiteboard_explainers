@@ -151,6 +151,7 @@ export const PROVIDER_PRESETS: Record<StudioNodeKind, ProviderPreset[]> = {
   ],
   music: [
     { provider: 'lyria-3', label: 'Lyria 3', models: ['lyria-3'] },
+    { provider: 'upload', label: 'Direct Upload', models: ['custom-audio'] },
     { provider: 's3-library', label: 'S3 Library', models: ['s3-track', 'none'] },
     { provider: 'static', label: 'Static Track', models: ['static-track'] },
     { provider: 'none', label: 'None', models: ['none'] },
@@ -253,7 +254,7 @@ export const PALETTE_ITEMS: PaletteItem[] = [
       model: 'nano-banana-3',
       position,
       status: 'idle',
-      config: { mode: 'textures', theme: 'auto', resolution: '4k', promptOverride: 'Obsidian technical chalkboard texture with subtle glowing accents' },
+      config: { mode: 'textures', blendMode: 'backdrop', theme: 'auto', resolution: '4k', promptOverride: 'Obsidian technical chalkboard texture with subtle glowing accents' },
     }),
   },
   {
@@ -270,7 +271,7 @@ export const PALETTE_ITEMS: PaletteItem[] = [
       model: 'veo-3-4k',
       position,
       status: 'idle',
-      config: { mode: 'b-roll', theme: 'auto', resolution: '4k', promptOverride: 'Smooth macro camera glide over dark server racks with cyan data pulses' },
+      config: { mode: 'b-roll', blendMode: 'cutaway', theme: 'auto', resolution: '4k', promptOverride: 'Smooth macro camera glide over dark server racks with cyan data pulses' },
     }),
   },
   {

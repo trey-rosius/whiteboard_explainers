@@ -53,6 +53,7 @@ export interface GraphArtifactStore {
   readGraph(jobId: string): Promise<StudioGraph | null>;
   writeGraph(jobId: string, graph: StudioGraph): Promise<string>;
   getSignedArtifactUrl(key: string, expiresInSeconds?: number): Promise<string>;
+  getSignedUploadUrl(key: string, contentType: string, expiresInSeconds?: number): Promise<string>;
   writeJobJson(jobId: string, relPath: string, data: unknown): Promise<string>;
   readJobJson<T = unknown>(jobId: string, relPath: string): Promise<T | null>;
 }
@@ -144,6 +145,14 @@ export class S3GraphArtifactStore implements GraphArtifactStore {
     return getSignedUrl(this.s3, new GetObjectCommand({ Bucket: this.bucket, Key: key }), { expiresIn: expiresInSeconds });
   }
 
+  async getSignedUploadUrl(key: string, contentType: string, expiresInSeconds = 15 * 60): Promise<string> {
+    return getSignedUrl(
+      this.s3,
+      new PutObjectCommand({ Bucket: this.bucket, Key: key, ContentType: contentType }),
+      { expiresIn: expiresInSeconds },
+    );
+  }
+
   async writeJobJson(jobId: string, relPath: string, data: unknown): Promise<string> {
     const key = `explainer/${jobId}/${relPath.replace(/^\/+/, '')}`;
     await this.s3.send(new PutObjectCommand({
@@ -221,6 +230,10 @@ export class InMemoryGraphArtifactStore implements GraphArtifactStore {
 
   async getSignedArtifactUrl(key: string): Promise<string> {
     return `memory://${key}`;
+  }
+
+  async getSignedUploadUrl(key: string): Promise<string> {
+    return `memory-upload://${key}`;
   }
 
   async writeJobJson(jobId: string, relPath: string, data: unknown): Promise<string> {

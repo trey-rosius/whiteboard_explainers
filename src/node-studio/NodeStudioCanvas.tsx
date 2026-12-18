@@ -32,7 +32,7 @@ import {
 } from './catalog';
 import { ExecutionBar, type TelemetryEntry } from './ExecutionBar';
 import { GlowingEdge, type GlowingEdgeData } from './GlowingEdge';
-import { autoLayoutGraph } from './layout';
+import { autoLayoutGraph, hasNodeOverlap } from './layout';
 import { NodeInspector, type VoiceOption } from './NodeInspector';
 import { NodePalette, PALETTE_DRAG_MIME, QuickAddModal } from './NodePalette';
 import { StudioNodeCard, type NodePreviewMedia, type StudioNodeCardData } from './StudioNodeCard';
@@ -87,7 +87,7 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
   const [voices, setVoices] = useState<VoiceOption[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<Set<string>>(new Set());
-  const [paletteOpen, setPaletteOpen] = useState(true);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [snapToGrid, setSnapToGrid] = useState(true);
   const [telemetry, setTelemetry] = useState<TelemetryEntry[]>([]);
@@ -116,15 +116,17 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
       try {
         const res: any = await (studioGraph as any).getNodeArtifact({ jobId, nodeId });
         const arts: Array<{ contentType: string; url?: string }> = res?.artifacts ?? [];
-        const audioUrl = arts.find((a) => a.contentType?.startsWith('audio/'))?.url;
-        const videoUrl = arts.find((a) => a.contentType?.startsWith('video/'))?.url;
+        const targetKind = graphRef.current?.nodes.find((n) => n.id === nodeId)?.kind;
+        const audioUrl = arts.find((a) => a.contentType?.startsWith('audio/') || (targetKind === 'music' && a.contentType === 'video/mp4'))?.url;
+        const videoUrl = targetKind === 'music' ? undefined : arts.find((a) => a.contentType?.startsWith('video/'))?.url;
         const imageUrls = arts.filter((a) => a.contentType?.startsWith('image/') && a.url).map((a) => a.url!);
         const scenes = Array.isArray(res?.output?.data?.spec?.scenes)
           ? res.output.data.spec.scenes.map((s: any) => ({ id: s.id, kind: s.kind, title: s.title ?? s.heading }))
           : undefined;
+        const generatedPrompt = typeof res?.output?.data?.generatedPrompt === 'string' ? res.output.data.generatedPrompt : undefined;
         setPreviews((prev) => ({
           ...prev,
-          [nodeId]: { audioUrl, videoUrl, imageUrls, scenes, durationMs: res?.output?.durationMs },
+          [nodeId]: { audioUrl, videoUrl, imageUrls, scenes, durationMs: res?.output?.durationMs, generatedPrompt },
         }));
       } catch {}
     },
@@ -148,9 +150,11 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
         (explainer as any).voices().catch(() => []),
       ]);
       const loaded = res.graph as StudioGraph;
-      setGraph(loaded);
+      const spaced = hasNodeOverlap(loaded) ? autoLayoutGraph(loaded) : loaded;
+      setGraph(spaced);
       setVoices(Array.isArray(voiceList) ? voiceList : []);
-      setDirty(false);
+      setDirty(spaced !== loaded);
+      setTimeout(() => fitView({ padding: 0.16, duration: 240 }), 60);
       // Best-effort prefetch media previews for completed nodes
       for (const n of loaded.nodes) {
         if (n.status === 'done' || n.status === 'cached') refreshNodePreview(n.id);
@@ -202,7 +206,7 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
               ),
             };
           });
-          if (ev.status === 'done' || ev.status === 'cached') refreshNodePreview(ev.nodeId);
+          if (ev.status === 'done' || ev.status === 'cached' || ev.status === 'awaiting-input') refreshNodePreview(ev.nodeId);
         });
         setWsLive(true);
       } catch {
@@ -310,7 +314,7 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
   );
 
   const handleRunNode = useCallback(
-    async (nodeId: string) => {
+    async (nodeId: string, force = false) => {
       if (dirty) {
         const ok = await handleSave();
         if (!ok) return;
@@ -325,8 +329,8 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
       setBusy('run-node');
       setError('');
       try {
-        await (studioGraph as any).runNode({ jobId, nodeId });
-        flash(`Queued node "${nodeId}"`);
+        await (studioGraph as any).runNode({ jobId, nodeId, force });
+        flash(force ? `Regenerating "${nodeId}"…` : `Queued node "${nodeId}"`);
       } catch (e: any) {
         setError(e?.message ?? String(e));
       } finally {
@@ -334,6 +338,157 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
       }
     },
     [dirty, handleSave, demo, simulateDemoRun, jobId, flash],
+  );
+
+  const handleGeneratePrompt = useCallback(
+    async (nodeId: string) => {
+      if (dirty) {
+        const ok = await handleSave();
+        if (!ok) return;
+      }
+      const targetNode = graphRef.current?.nodes.find((n) => n.id === nodeId);
+      if (!targetNode) return;
+      if (demo) {
+        const src = graphRef.current?.nodes.find((n) => n.kind === 'source');
+        const topic = src && src.kind === 'source' ? src.config.topic : 'Technical Explainer';
+        const prompt =
+          targetNode.kind === 'music'
+            ? `30-second instrumental background soundtrack for "${topic}". Sleek minimal ambient electronic bed, 88-96 BPM, warm felt synth pads, soft plucked arpeggio. Instrumental only, no vocals, clean mix bed for voiceover.`
+            : `Create a high-contrast vertical 9:16 obsidian background plate for "${topic}". Subtle warm amber and sky-cyan rim lighting, generous negative space for Remotion typography. Strictly no embedded text, no logos, no watermarks.`;
+        setGraph((prev) =>
+          prev
+            ? {
+                ...prev,
+                nodes: prev.nodes.map((n) =>
+                  n.id === nodeId && (n.kind === 'visual' || n.kind === 'music')
+                    ? ({ ...n, status: 'awaiting-input', config: { ...n.config, generatedPrompt: prompt } } as StudioNode)
+                    : n,
+                ),
+              }
+            : prev,
+        );
+        flash(`Generated Ultra prompt for "${nodeId}"`);
+        return;
+      }
+      setBusy('prompt');
+      setError('');
+      try {
+        const res = await (studioGraph as any).generateNodePrompt({ jobId, nodeId });
+        if (res?.graph) setGraph(res.graph);
+        if (res?.generatedPrompt) {
+          setPreviews((prev) => ({
+            ...prev,
+            [nodeId]: { ...prev[nodeId], generatedPrompt: res.generatedPrompt },
+          }));
+        }
+        setDirty(false);
+        flash(`Generated prompt for "${nodeId}" — click Copy Prompt!`);
+      } catch (e: any) {
+        setError(e?.message ?? String(e));
+      } finally {
+        setBusy('');
+      }
+    },
+    [dirty, handleSave, demo, jobId, flash],
+  );
+
+  const handleUploadNodeAsset = useCallback(
+    async (nodeId: string, file: File) => {
+      const targetNode = graphRef.current?.nodes.find((n) => n.id === nodeId);
+      if (!targetNode) return;
+      const mime = file.type || (file.name.endsWith('.mp4') ? 'video/mp4' : file.name.endsWith('.wav') ? 'audio/wav' : file.name.endsWith('.mp3') ? 'audio/mpeg' : 'image/png');
+      const promptUsed =
+        targetNode.kind === 'visual'
+          ? targetNode.config.generatedPrompt ?? targetNode.config.promptOverride
+          : targetNode.kind === 'music'
+          ? targetNode.config.generatedPrompt ?? targetNode.config.prompt
+          : undefined;
+
+      if (demo) {
+        const blobUrl = URL.createObjectURL(file);
+        setPreviews((prev) => ({
+          ...prev,
+          [nodeId]: {
+            ...prev[nodeId],
+            ...(mime.startsWith('audio/') || targetNode.kind === 'music' ? { audioUrl: blobUrl } : {}),
+            ...(targetNode.kind !== 'music' && mime.startsWith('video/') ? { videoUrl: blobUrl } : {}),
+            ...(mime.startsWith('image/') ? { imageUrls: [blobUrl] } : {}),
+          },
+        }));
+        setGraph((prev) =>
+          prev
+            ? {
+                ...prev,
+                nodes: prev.nodes.map((n) =>
+                  n.id === nodeId && (n.kind === 'visual' || n.kind === 'music')
+                    ? ({
+                        ...n,
+                        status: 'done',
+                        cacheKey: `upload_${Date.now().toString(36)}`,
+                        config: {
+                          ...n.config,
+                          uploadedAssetKey: `demo/${file.name}`,
+                          uploadedFilename: file.name,
+                          uploadedContentType: mime,
+                          ...(n.kind === 'music' ? { enabled: true } : {}),
+                        },
+                      } as StudioNode)
+                    : n,
+                ),
+              }
+            : prev,
+        );
+        pushTelemetry({ at: new Date().toISOString(), nodeId, status: 'done', cacheKey: `upload_${file.name}`, durationMs: 0 });
+        flash(`Attached ${file.name} to "${nodeId}"`);
+        return;
+      }
+
+      if (!demo && dirty) {
+        const ok = await handleSave();
+        if (!ok) return;
+      }
+
+      setError('');
+      try {
+        const { uploadUrl, s3Key, contentType, filename } = await (studioGraph as any).createNodeUploadUrl({
+          jobId,
+          nodeId,
+          filename: file.name,
+          contentType: mime,
+        });
+        const putRes = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: { 'Content-Type': contentType },
+          body: file,
+        });
+        if (!putRes.ok) throw new Error(`S3 upload failed (HTTP ${putRes.status})`);
+        const attached = await (studioGraph as any).attachNodeAsset({
+          jobId,
+          nodeId,
+          s3Key,
+          filename,
+          contentType,
+          promptUsed,
+        });
+        if (attached?.graph) setGraph(attached.graph);
+        if (attached?.previewUrl) {
+          setPreviews((prev) => ({
+            ...prev,
+            [nodeId]: {
+              ...prev[nodeId],
+              ...(contentType.startsWith('audio/') || targetNode.kind === 'music' ? { audioUrl: attached.previewUrl } : {}),
+              ...(targetNode.kind !== 'music' && contentType.startsWith('video/') ? { videoUrl: attached.previewUrl } : {}),
+              ...(contentType.startsWith('image/') ? { imageUrls: [attached.previewUrl] } : {}),
+            },
+          }));
+        }
+        setDirty(false);
+        flash(`Uploaded ${filename} → "${nodeId}" ready`);
+      } catch (e: any) {
+        setError(e?.message ?? String(e));
+      }
+    },
+    [demo, dirty, handleSave, jobId, flash, pushTelemetry],
   );
 
   const handleRunFromNode = useCallback(
@@ -526,6 +681,7 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
             onDuplicateNode: handleDuplicateNode,
             onDeleteNode: handleDeleteNode,
             onQuickSwapProvider: handleQuickSwapProvider,
+            onUploadAsset: handleUploadNodeAsset,
             onOpenRecorder: handleOpenRecorder,
           },
         };
@@ -540,6 +696,7 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
     handleDuplicateNode,
     handleDeleteNode,
     handleQuickSwapProvider,
+    handleUploadNodeAsset,
     handleOpenRecorder,
   ]);
 
@@ -718,8 +875,8 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
   return (
     <div className="fixed inset-0 z-50 bg-[#050608] text-white flex flex-col">
       {/* Top Toolbar */}
-      <header className="h-14 px-4 border-b border-zinc-800/90 bg-black/90 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0 z-30">
-        <div className="flex items-center gap-3 min-w-0">
+      <header className="h-14 px-4 border-b border-zinc-800/90 bg-black/90 backdrop-blur-xl flex items-center justify-between gap-3 shrink-0 z-30 overflow-hidden">
+        <div className="flex items-center gap-3 min-w-0 flex-1">
           <button
             type="button"
             onClick={onClose}
@@ -727,12 +884,12 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
           >
             ← Back to Studio
           </button>
-          <div className="min-w-0 flex items-center gap-2">
-            <span className="text-sm font-semibold text-white truncate max-w-[34ch]">{title}</span>
-            <span className="hidden md:inline font-mono text-[11px] px-2 py-0.5 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-400">
+          <div className="min-w-0 flex-1 flex items-center gap-2 overflow-hidden">
+            <span className="text-sm font-semibold text-white truncate">{title}</span>
+            <span className="hidden lg:inline font-mono text-[11px] px-2 py-0.5 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-400 shrink-0">
               {jobId}
             </span>
-            <span className={`hidden sm:inline-flex items-center gap-1.5 text-[10px] font-mono ${wsLive ? 'text-emerald-400' : 'text-zinc-500'}`}>
+            <span className={`hidden sm:inline-flex items-center gap-1.5 text-[10px] font-mono shrink-0 ${wsLive ? 'text-emerald-400' : 'text-zinc-500'}`}>
               <span className={`w-1.5 h-1.5 rounded-full ${wsLive ? 'bg-emerald-400 animate-pulse' : 'bg-zinc-600'}`} />
               {wsLive ? 'Live' : 'Offline'}
             </span>
@@ -855,6 +1012,8 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
             onSave={handleSave}
             onRunNode={handleRunNode}
             onRunFromNode={handleRunFromNode}
+            onGeneratePrompt={handleGeneratePrompt}
+            onUploadAsset={handleUploadNodeAsset}
             onOpenRecorder={handleOpenRecorder}
             onClose={() => setSelectedNodeId(null)}
           />

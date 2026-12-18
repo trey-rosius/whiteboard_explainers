@@ -6,6 +6,7 @@
  */
 import { autoCaptionStyle, keyWords } from './captions';
 import { autoTitleStyle } from './title';
+import { foldText, siteOf } from './quote';
 import type { BoardScene, Element, PlacedElement, Step, VideoSpec } from './schema';
 import { CONTENT, FORMAT_SCALE, FRAME, gridToPx, ringPoint, ringRadius, type Format } from './layout';
 import { DEFAULT_COLOR, THEMES } from './theme';
@@ -15,7 +16,10 @@ import {
   type CaptionChunk,
   type Issue,
   type PlanAction,
+  type PlanCounter,
+  type PlanSourceCard,
   type PlanElement,
+  type PlanMedia,
   type PlanScene,
   type RenderPlan,
 } from './plan';
@@ -131,6 +135,93 @@ export function compile(spec: VideoSpec, opts: CompileOptions = {}): { plan: Ren
       sfx: [],
       estimatedTiming: estimated && parsed.tokens.length > 0,
     };
+
+    if (sc.kind === 'media' || sc.kind === 'numbers') {
+      // Photos, clips and drawn scenes dissolve into each other (see the story pass after this loop).
+      const assetOf = (id: string | undefined, sw: string) => {
+        if (!id) return undefined;
+        const a = spec.assets.find((x) => x.id === id);
+        if (!a) issues.push({ level: 'error', code: 'BAD_REF', where: sw, message: `Asset "${id}" is not in the assets list.`, fix: `Use one of: ${spec.assets.map((x) => x.id).join(', ') || 'none'}` });
+        return a;
+      };
+      const mediaOf = (a: NonNullable<ReturnType<typeof assetOf>>, o: { move?: PlanMedia['move']; focus?: [number, number]; fit?: 'cover' | 'fill'; overlay?: string; caption?: string; trimIn?: number }): PlanMedia => {
+        const { w, h } = FRAME[format];
+        // A wide group photo on a phone screen: cropping would lose most of the people, so show it whole over a blurred copy.
+        const mismatch = Math.max(a.width / a.height / (w / h), w / h / (a.width / a.height));
+        const trimFrames = Math.round((o.trimIn ?? 0) * fps);
+        return {
+          src: a.src ?? '', type: a.type, width: a.width, height: a.height, move: o.move ?? 'push-in', focus: o.focus ?? a.focus ?? [0.5, 0.42],
+          fit: o.fit ?? (mismatch > 1.8 ? 'fill' : 'cover'), overlay: o.overlay, caption: o.caption, trimFrames,
+          clipFrames: a.type === 'video' && a.duration ? Math.max(1, Math.round(a.duration * fps) - trimFrames) : undefined, posterSrc: a.posterSrc,
+        };
+      };
+      if (sc.kind === 'media') {
+        const a = assetOf(sc.asset, `${where} asset`);
+        if (a) {
+          base.media = mediaOf(a, sc);
+          if (a.type === 'video' && base.media.clipFrames !== undefined && base.media.clipFrames < durationInFrames - 12) {
+            issues.push({ level: 'warn', code: 'CLIP_SHORT', where, message: `The clip has ${(base.media.clipFrames / fps).toFixed(1)}s left from trimIn but the narration runs ${(durationInFrames / fps).toFixed(1)}s; its last frame holds for the rest.`, fix: 'Shorten this narration, lower trimIn, or use a photo for part of it.' });
+          }
+        }
+      } else {
+        const backdrop = assetOf(sc.asset, `${where} asset`);
+        const items: PlanCounter[] = [];
+        for (const [k, it] of sc.items.entries()) {
+          const m = parseAt(it.at, Object.keys(cueFrames));
+          const f = m && m[1] in cueFrames ? cueFrames[m[1]] + (m[3] ? (m[2] === '-' ? -1 : 1) * Math.round(parseFloat(m[3]) * fps) : 0) : null;
+          if (f === null) issues.push({ level: 'error', code: 'UNKNOWN_CUE', where: `${where} items[${k}]`, message: `Cue "${it.at}" is not in the narration.`, fix: Object.keys(cueFrames).length ? `Available cues: ${Object.keys(cueFrames).join(', ')}` : 'Add {cue} markers to the narration.' });
+          items.push({ value: it.value, prefix: it.prefix, suffix: it.suffix, label: it.label, frame: Math.max(0, Math.min(durationInFrames - 2, f ?? 0)) });
+        }
+        base.numbers = { heading: sc.heading, items, backdrop: backdrop ? mediaOf(backdrop, { move: 'hold', fit: 'cover' }) : undefined };
+        // The last counter needs time to roll and be read.
+        const lastAt = Math.max(0, ...items.map((i) => i.frame));
+        base.durationInFrames = Math.max(base.durationInFrames, lastAt + Math.round(2.6 * fps));
+      }
+      scenes.push(base);
+      return;
+    }
+
+    if (sc.kind === 'talk') {
+      base.talk = { overlay: sc.overlay };
+      scenes.push(base);
+      return;
+    }
+
+    if (sc.kind === 'source') {
+      const cueAt = (name: string | undefined, sw: string): number | null => {
+        if (!name) return null;
+        const m = parseAt(name, Object.keys(cueFrames));
+        const f = m && m[1] in cueFrames ? cueFrames[m[1]] + (m[3] ? (m[2] === '-' ? -1 : 1) * Math.round(parseFloat(m[3]) * fps) : 0) : null;
+        if (f === null) issues.push({ level: 'error', code: 'UNKNOWN_CUE', where: sw, message: `Cue "${name}" is not in the narration.`, fix: Object.keys(cueFrames).length ? `Available cues: ${Object.keys(cueFrames).join(', ')}` : 'Add {cue} markers to the narration.' });
+        return f;
+      };
+      const span = Math.max(1, narrationEnd - HEAD);
+      const cards: PlanSourceCard[] = [];
+      for (const [k, card] of sc.cards.entries()) {
+        const sw = `${where} cards[${k}]`;
+        const doc = spec.sources.find((d) => d.id === card.source);
+        if (!doc) {
+          issues.push({ level: 'error', code: 'BAD_REF', where: sw, message: `Source "${card.source}" is not in the sources list.`, fix: `Use one of: ${spec.sources.map((d) => d.id).join(', ') || 'none (add the page to \`sources\`)'}` });
+          continue;
+        }
+        const want = card.quote ? foldText(card.quote) : '';
+        const shot = doc.shots.find((x) => foldText(x.quote ?? '') === want && !!x.src);
+        const enter = cueAt(card.at, `${sw} at`) ?? (k === 0 ? 0 : HEAD + Math.round((span * k) / sc.cards.length));
+        const highlight = cueAt(card.highlight, `${sw} highlight`) ?? enter + 16;
+        cards.push({
+          label: doc.label, site: doc.site ?? (doc.url ? siteOf(doc.url) : ''), title: doc.title, quote: card.quote, fallback: !shot, src: shot?.src,
+          width: shot?.width ?? 900, height: shot?.height ?? 1125, boxes: shot?.boxes ?? [], ...(shot?.whole ? { whole: true } : {}),
+          enterFrame: Math.max(0, Math.min(durationInFrames - 20, enter)), highlightFrame: Math.max(enter + 8, Math.min(durationInFrames - 12, highlight)),
+          tilt: [-2.2, 1.8, -1.2][k] ?? 0,
+        });
+      }
+      base.source = { cards };
+      // The last card needs time to land and its highlight time to be read.
+      const lastHi = Math.max(0, ...cards.map((c) => c.highlightFrame));
+      base.durationInFrames = Math.max(base.durationInFrames, lastHi + Math.round(1.6 * fps));
+      scenes.push(base);
+      return;
+    }
 
     if (sc.kind === 'title') {
       // An unknown icon only costs the title its picture, never the video.
@@ -411,6 +502,20 @@ export function compile(spec: VideoSpec, opts: CompileOptions = {}): { plan: Ren
     scenes.push(base);
   });
 
+  // Story mode: a photo, a drawn board and a title card are cut together like film, so every change of scene is a
+  // cross-dissolve (the previous scene keeps playing under the new one) rather than a fade through black. Only the
+  // first scene fades in and the last fades out, into the end card. A `continue` board still carries on without any transition.
+  if (spec.scenes.some((s) => s.kind === 'media' || s.kind === 'numbers')) {
+    scenes.forEach((ps, i) => {
+      const sc = spec.scenes[i];
+      const before = scenes[i - 1];
+      if (!before || (sc.kind === 'board' && sc.continue)) return;
+      ps.dissolve = true;
+      ps.fadeIn = false;
+      before.fadeOut = false;
+    });
+  }
+
   const { w, h } = FRAME[format];
   const plan: RenderPlan = {
     version: 1,
@@ -427,6 +532,8 @@ export function compile(spec: VideoSpec, opts: CompileOptions = {}): { plan: Ren
     presenter: spec.presenter,
     endFrames: spec.brandKit ? END_CARD_FRAMES : undefined,
     music: spec.music ? { src: spec.music.src, volume: spec.music.volume } : undefined,
+    backdrop: spec.backdrop ? { src: spec.backdrop.src, type: spec.backdrop.type, opacity: spec.backdrop.opacity, blur: spec.backdrop.blur } : undefined,
+    grade: spec.grade,
     scenes,
     totalFrames: scenes.reduce((s, sc) => s + sc.durationInFrames, 0) + (spec.brandKit ? END_CARD_FRAMES : 0),
   };

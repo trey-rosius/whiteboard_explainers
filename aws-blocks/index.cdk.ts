@@ -4,6 +4,7 @@ import {
   aws_iam as iam,
   aws_lambda as lambda,
   aws_s3 as s3,
+  aws_ssm as ssm,
 } from 'aws-cdk-lib';
 import { NodejsFunction, OutputFormat } from 'aws-cdk-lib/aws-lambda-nodejs';
 import { Hosting, BlocksStack, BlocksPresets } from '@aws-blocks/blocks/cdk';
@@ -11,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { cpSync, rmSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { getStackName } from '@aws-blocks/blocks/scripts';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -79,7 +81,9 @@ if (!sandboxMode) {
     handler: 'handler',
     runtime: lambda.Runtime.NODEJS_22_X,
     architecture: lambda.Architecture.ARM_64,
-    memorySize: 1024,
+    // Story mode transcodes phone clips (4K HEVC → 1080p H.264) in this function: more CPU, and /tmp room for the original plus the proxy.
+    memorySize: 2048,
+    ephemeralStorageSize: cdk.Size.mebibytes(2048),
     timeout: cdk.Duration.minutes(15),
     // A durable execution stays pinned to the version it started on, possibly for days while waiting for a recording.
     // Deleting that version on deploy hangs the stack and strands the video, so versions are kept.
@@ -90,7 +94,8 @@ if (!sandboxMode) {
     depsLockFilePath: join(__dirname, '..', 'package-lock.json'),
     environment: {
       EXPLAINER_BUCKET: bucket.bucketName,
-      BEDROCK_MODEL_ID: 'us.anthropic.claude-sonnet-4-6',
+      BEDROCK_MODEL_ID: 'us.anthropic.claude-opus-4-6-v1',
+      RESEARCH_JUDGE_MODEL: 'us.anthropic.claude-sonnet-4-6',
       EXPLAINER_SSM_PREFIX: '/video-explainer/',
       QA_VISION: 'true',
       BLOCKS_API_URL: blocksStack.apiUrl,
@@ -134,6 +139,32 @@ if (!sandboxMode) {
     resources: [`arn:aws:secretsmanager:${cdk.Stack.of(blocksStack).region}:${account}:secret:video-explainer/progress-token-*`],
   }));
 
+  // Proof shots: a small x86_64 function with headless Chrome that photographs the pages a video quotes.
+  const captureFn = new NodejsFunction(blocksStack, 'ExplainerCapture', {
+    functionName: `${stackName}-capture`,
+    entry: join(explainerRoot, 'pipeline', 'capture-handler.ts'),
+    handler: 'handler',
+    runtime: lambda.Runtime.NODEJS_22_X,
+    architecture: lambda.Architecture.X86_64,
+    memorySize: 2048,
+    timeout: cdk.Duration.seconds(90),
+    projectRoot: join(__dirname, '..'),
+    depsLockFilePath: join(__dirname, '..', 'package-lock.json'),
+    environment: { EXPLAINER_BUCKET: bucket.bucketName, NODE_OPTIONS: '--enable-source-maps' },
+    bundling: {
+      format: OutputFormat.ESM,
+      target: 'node22',
+      mainFields: ['module', 'main'],
+      // Chrome ships as a compressed binary inside the package; it must be installed, not bundled.
+      nodeModules: ['@sparticuz/chromium'],
+      banner: "import{createRequire as __bannerCreateRequire}from'module';const require=__bannerCreateRequire(import.meta.url);",
+      sourceMap: true,
+    },
+  });
+  bucket.grantPut(captureFn, 'explainer/*');
+  captureFn.grantInvoke(pipelineFn);
+  pipelineFn.addEnvironment('CAPTURE_FUNCTION', captureFn.functionName);
+
   // Role assumed by Remotion's render functions (name is fixed by Remotion), plus write access to our bucket.
   const remotionRole = new iam.Role(blocksStack, 'RemotionLambdaRole', {
     roleName: 'remotion-lambda-role',
@@ -169,7 +200,7 @@ if (!sandboxMode) {
   }));
   blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
     actions: ['ssm:GetParameters', 'ssm:GetParameter'],
-    resources: ['voices', 'elevenlabs-voice-id', 'max-concurrent', 'daily-limit'].map((n) => `arn:aws:ssm:${cdk.Stack.of(blocksStack).region}:${account}:parameter/video-explainer/${n}`),
+    resources: ['voices', 'elevenlabs-voice-id', 'ai-voice', 'max-concurrent', 'daily-limit', 'owner-email', 'free-video-limit', 'paid-emails', 'remotion-function-name', 'remotion-serve-url', 'render-max-lambdas'].map((n) => `arn:aws:ssm:${cdk.Stack.of(blocksStack).region}:${account}:parameter/video-explainer/${n}`),
   }));
   blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
     actions: ['s3:GetObject', 's3:ListBucket'],
@@ -180,10 +211,17 @@ if (!sandboxMode) {
     actions: ['s3:DeleteObject'],
     resources: [bucket.arnForObjects('explainer/*')],
   }));
-  // Short-lived presigned uploads of the user's narration takes, and nothing else.
+  // Short-lived presigned uploads of the user's narration takes, story photos, clips and music, and proof-style
+  // screenshots (each person's own prefix), and nothing else.
   blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
     actions: ['s3:PutObject'],
-    resources: [bucket.arnForObjects('explainer/*/narration/*')],
+    resources: [bucket.arnForObjects('explainer/*/narration/*'), bucket.arnForObjects('explainer/assets/*'), bucket.arnForObjects('explainer/proof-uploads/*')],
+  }));
+  // "Tell the story": speech-to-text on a voice note the owner uploaded. Transcribe reads the note and writes its result
+  // with these same credentials: the GetObject (explainer/*) and PutObject (explainer/assets/*) grants above cover both.
+  blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['transcribe:StartTranscriptionJob', 'transcribe:GetTranscriptionJob'],
+    resources: [`arn:aws:transcribe:${cdk.Stack.of(blocksStack).region}:${account}:transcription-job/story-tell-*`],
   }));
   // Posting kit: writes a description and hashtags from the final script for videos that have none, and saves them.
   blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
@@ -194,11 +232,25 @@ if (!sandboxMode) {
     actions: ['s3:PutObject'],
     resources: [bucket.arnForObjects('explainer/*/metadata.json')],
   }));
-  // Script editor: saves the edited script (with a backup next to it) and refreshes the recording page's request.
+  // Script editor & Node Studio: saves edited scripts, graph.json, node artifacts, and runs Remotion Lambda renders.
   blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
     actions: ['s3:PutObject'],
-    resources: [bucket.arnForObjects('explainer/*/spec.*'), bucket.arnForObjects('explainer/*/narration-request.json')],
+    resources: [
+      bucket.arnForObjects('explainer/*/spec.*'),
+      bucket.arnForObjects('explainer/*/narration-request.json'),
+      bucket.arnForObjects('explainer/*/graph.json'),
+      bucket.arnForObjects('explainer/*/nodes/*'),
+    ],
   }));
+  blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['lambda:InvokeFunction'],
+    resources: [`arn:aws:lambda:${cdk.Stack.of(blocksStack).region}:${account}:function:remotion-render-*`],
+  }));
+  blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
+    actions: ['s3:GetObject', 's3:PutObject', 's3:ListBucket', 's3:GetBucketLocation', 's3:DeleteObject'],
+    resources: ['arn:aws:s3:::remotionlambda-*', 'arn:aws:s3:::remotionlambda-*/*'],
+  }));
+  blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({ actions: ['s3:ListAllMyBuckets'], resources: ['*'] }));
 
   // Sign-in (the AuthCognito block has no option for these yet). Email codes need SES, and SES needs a sending
   // authorization policy on the identity for email.cognito-idp.amazonaws.com. Open sign-up is off: this is the only account.
@@ -219,6 +271,21 @@ if (!sandboxMode) {
     messageAction: 'SUPPRESS',
     userAttributes: [{ name: 'email', value: ownerEmail }, { name: 'email_verified', value: 'true' }],
   });
+  // The API reads this to know who owns the videos made before the studio had several people.
+  new ssm.StringParameter(blocksStack, 'StudioOwnerEmail', { parameterName: '/video-explainer/owner-email', stringValue: ownerEmail.trim().toLowerCase() });
+  // Other people (STUDIO_MEMBER_EMAILS in .env, comma-separated). Each has a private library and calendar.
+  // The id comes from the email, so adding or removing one person never touches the others' accounts.
+  const members = [...new Set((process.env.STUDIO_MEMBER_EMAILS ?? '').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean))]
+    .filter((e) => e !== ownerEmail.trim().toLowerCase());
+  for (const email of members) {
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error(`STUDIO_MEMBER_EMAILS: "${email}" is not an email address`);
+    new cognito.CfnUserPoolUser(blocksStack, `StudioMember${createHash('sha256').update(email).digest('hex').slice(0, 10)}`, {
+      userPoolId: userPool.ref,
+      username: email,
+      messageAction: 'SUPPRESS',
+      userAttributes: [{ name: 'email', value: email }, { name: 'email_verified', value: 'true' }],
+    });
+  }
 
   new cdk.CfnOutput(blocksStack, 'ExplainerBucketName', { value: bucket.bucketName });
   new cdk.CfnOutput(blocksStack, 'ExplainerPipelineAlias', { value: pipelineAlias.functionArn });

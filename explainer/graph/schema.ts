@@ -98,9 +98,14 @@ export const VisualNodeSchema = z.object({
   kind: z.literal('visual'),
   config: z.object({
     mode: z.enum(['whiteboard-dsl', 'textures', 'b-roll', 'hybrid']).default('whiteboard-dsl'),
+    blendMode: z.enum(['backdrop', 'cutaway']).optional(),
     theme: z.enum([...THEME_IDS, 'auto']).default('auto'),
     resolution: z.enum(['1080p', '4k']).default('1080p'),
     promptOverride: z.string().optional(),
+    generatedPrompt: z.string().optional(),
+    uploadedAssetKey: z.string().optional(),
+    uploadedFilename: z.string().optional(),
+    uploadedContentType: z.string().optional(),
   }).strict(),
 }).strict();
 
@@ -112,6 +117,10 @@ export const MusicNodeSchema = z.object({
     level: z.enum(['soft', 'medium', 'loud']).default('soft'),
     musicKey: z.string().optional(),
     prompt: z.string().optional(),
+    generatedPrompt: z.string().optional(),
+    uploadedAssetKey: z.string().optional(),
+    uploadedFilename: z.string().optional(),
+    uploadedContentType: z.string().optional(),
   }).strict(),
 }).strict();
 
@@ -218,7 +227,7 @@ export function defaultGraphForJob(job: JobLike): StudioGraph {
         label: hasFixedScript ? 'Overnight Brief & Sources' : '5-Agent Research Swarm',
         provider: hasFixedScript ? 'creator' : 'bedrock-swarm',
         model: hasFixedScript ? 'fixed-input' : '5-agent-swarm',
-        position: { x: 40, y: 200 },
+        position: { x: 60, y: 380 },
         status: initialStatus,
         config: {
           topic: job.topic,
@@ -235,7 +244,7 @@ export function defaultGraphForJob(job: JobLike): StudioGraph {
         label: hasFixedScript ? 'Verbatim Script' : 'Script Writer',
         provider: hasFixedScript ? 'creator' : 'bedrock',
         model: hasFixedScript ? 'verbatim' : 'us.anthropic.claude-opus-4-6-v1',
-        position: { x: 340, y: 200 },
+        position: { x: 520, y: 380 },
         status: initialStatus,
         config: {
           ...(hasFixedScript ? { verbatimScript: job.script } : {}),
@@ -249,7 +258,7 @@ export function defaultGraphForJob(job: JobLike): StudioGraph {
         label: 'Storyboard & Layout DSL',
         provider: 'bedrock',
         model: 'us.anthropic.claude-opus-4-6-v1',
-        position: { x: 640, y: 200 },
+        position: { x: 980, y: 380 },
         status: initialStatus,
         config: {
           format: job.format,
@@ -264,7 +273,7 @@ export function defaultGraphForJob(job: JobLike): StudioGraph {
         label: isSelf ? 'Self Recording' : `Voice (${job.voiceName ?? 'ElevenLabs'})`,
         provider: isSelf ? 'self-record' : 'elevenlabs',
         model: isSelf ? 'browser-mic' : 'eleven_v3',
-        position: { x: 960, y: 40 },
+        position: { x: 1460, y: 20 },
         status: initialStatus,
         config: {
           mode: isSelf ? 'self' : 'ai',
@@ -278,7 +287,7 @@ export function defaultGraphForJob(job: JobLike): StudioGraph {
         label: 'Scene Visuals & Textures',
         provider: 'remotion-vector',
         model: 'whiteboard-dsl',
-        position: { x: 960, y: 200 },
+        position: { x: 1460, y: 380 },
         status: initialStatus,
         config: {
           mode: 'whiteboard-dsl',
@@ -292,7 +301,7 @@ export function defaultGraphForJob(job: JobLike): StudioGraph {
         label: 'Background Music',
         provider: 's3-library',
         model: job.story?.musicKey ? 's3-track' : 'none',
-        position: { x: 960, y: 360 },
+        position: { x: 1460, y: 740 },
         status: initialStatus,
         config: {
           enabled: Boolean(job.story?.musicKey),
@@ -306,7 +315,7 @@ export function defaultGraphForJob(job: JobLike): StudioGraph {
         label: 'Remotion Lambda Render',
         provider: 'remotion-lambda',
         model: 'remotion-4.0',
-        position: { x: 1280, y: 200 },
+        position: { x: 1940, y: 380 },
         status: initialStatus,
         config: {
           format: job.format,

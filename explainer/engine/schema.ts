@@ -293,10 +293,153 @@ export const BoardScene = z.object({
   steps: z.array(Step).min(1),
 }).strict();
 
-export const Scene = z.discriminatedUnion('kind', [TitleScene, BoardScene]);
+// ─── Story mode: real photos and clips, with counters for the owner's own numbers ───
+
+/** A normalised point in the picture: [x, y] from 0..1, left-to-right and top-to-bottom. */
+const Focus = z.tuple([z.number().min(0).max(1), z.number().min(0).max(1)]);
+
+/**
+ * One of the owner's photos or clips, uploaded through the studio and described by the pipeline's analysis step.
+ * The writer only refers to assets by id; keys, sizes and the focal point are set by the pipeline.
+ */
+export const Asset = z.object({
+  id: Id,
+  /** S3 key of the file the renderer plays: the re-encoded photo, or the 1080p proxy of a clip. */
+  key: z.string().min(1),
+  type: z.enum(['image', 'video']),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  /** Clips only: seconds. */
+  duration: z.number().positive().optional(),
+  /** Clips only: S3 key of a still frame, shown while the clip loads and after it ends. */
+  poster: z.string().optional(),
+  /** What the picture shows, from the analysis step: who, how many, where, mood. */
+  description: z.string().optional(),
+  /** Where the eye should land (faces first), from the analysis step. */
+  focus: Focus.optional(),
+  /** Set by the pipeline just before rendering: a signed URL for `key`. */
+  src: z.string().optional(),
+  posterSrc: z.string().optional(),
+}).strict();
+export type Asset = z.infer<typeof Asset>;
+
+/** One photo or clip on screen for the length of its narration, with a slow camera move toward the focal point. */
+export const MediaScene = z.object({
+  id: Id,
+  kind: z.literal('media'),
+  /** Asset id from the top-level `assets` list. */
+  asset: Id,
+  move: z.enum(['push-in', 'pull-out', 'pan-left', 'pan-right', 'hold']).default('push-in'),
+  /** Overrides the asset's analysed focal point. */
+  focus: Focus.optional(),
+  /** `cover` fills the frame (crops toward the focal point); `fill` shows the whole picture over a blurred copy of itself. Left out: cover, unless the picture's shape is far from the frame's. */
+  fit: z.enum(['cover', 'fill']).optional(),
+  /** A short line in big type over the picture: the hook, a name, a place. At most 40 characters. */
+  overlay: z.string().max(40).optional(),
+  /** Lower-third caption: who or where this is. At most 60 characters. */
+  caption: z.string().max(60).optional(),
+  /** Clips only: seconds into the clip to start from. */
+  trimIn: z.number().min(0).optional(),
+  narration: z.string().min(1),
+}).strict();
+
+/**
+ * Up to three counters that roll up to the owner's real numbers, each on its own cue. Every value must appear in the
+ * top-level `facts` list, so no number is invented.
+ */
+export const NumbersScene = z.object({
+  id: Id,
+  kind: z.literal('numbers'),
+  heading: z.string().optional(),
+  /** Shown behind the counters when set, dimmed; otherwise the theme background. */
+  asset: Id.optional(),
+  items: z.array(z.object({
+    value: z.number().min(0),
+    /** Printed before the number ("$") or after it ("%", "+"). */
+    prefix: z.string().max(3).optional(),
+    suffix: z.string().max(6).optional(),
+    label: z.string().min(1).max(28),
+    /** Cue in the narration on which this counter starts rolling. */
+    at: z.string().min(1),
+  }).strict()).min(1).max(3),
+  narration: z.string().min(1),
+}).strict();
+
+// ─── Proof style: the narrator on camera, and screenshots of the real sources with the quoted line highlighted ───
+
+/** Normalised [x, y, w, h] in a screenshot, 0..1. */
+const Box = z.tuple([z.number(), z.number(), z.number(), z.number()]);
+
+/**
+ * A page the video quotes. The writer gives its address, the tag shown on the card and the sentences it quotes;
+ * the pipeline photographs each sentence where it sits on the page (`shots`).
+ */
+export const SourceDoc = z.object({
+  id: Id,
+  /** The page; optional for a screenshot the creator uploaded. */
+  url: z.string().url().optional(),
+  /** The tag pinned to the card: who published it ("Anthropic", "Microsoft", "Bank of Ghana"). */
+  label: z.string().min(1).max(24),
+  /** Set by the pipeline: the page's headline and site, for the card's caption and the typeset fallback. */
+  title: z.string().optional(),
+  site: z.string().optional(),
+  /** Set by the pipeline: one screenshot per quoted sentence (none when the page couldn't be photographed). */
+  shots: z.array(z.object({
+    quote: z.string().optional(),
+    key: z.string(),
+    src: z.string().optional(),
+    width: z.number().positive(),
+    height: z.number().positive(),
+    boxes: z.array(Box).default([]),
+    /** A screenshot the creator uploaded (already cropped): shown whole, with no highlighter. */
+    whole: z.boolean().optional(),
+  }).strict()).default([]),
+}).strict();
+export type SourceDoc = z.infer<typeof SourceDoc>;
+
+/** One to three source cards that slide in on the grid paper; each can sweep a highlighter over the sentence it quotes. */
+export const SourceScene = z.object({
+  id: Id,
+  kind: z.literal('source'),
+  cards: z.array(z.object({
+    /** Id from the top-level `sources` list. */
+    source: Id,
+    /** The exact sentence from the page, copied character for character; it is what gets highlighted. Leave out to show the top of the page. */
+    quote: z.string().max(400).optional(),
+    /** Cue on which the card slides in. Left out: the first card at the start, later ones spread over the narration. */
+    at: z.string().optional(),
+    /** Cue on which the highlighter sweeps the quote. Left out: just after the card lands. */
+    highlight: z.string().optional(),
+  }).strict()).min(1).max(3),
+  narration: z.string().min(1),
+}).strict();
+
+/** The narrator full screen, talking to camera. Without a recorded face, the overlay line on the theme instead. */
+export const TalkScene = z.object({
+  id: Id,
+  kind: z.literal('talk'),
+  /** A short hook in big type at the top ("The exponential time hypothesis is false"). At most 60 characters. */
+  overlay: z.string().max(60).optional(),
+  narration: z.string().min(1),
+}).strict();
+
+export const Scene = z.discriminatedUnion('kind', [TitleScene, BoardScene, MediaScene, NumbersScene, SourceScene, TalkScene]);
 export type Scene = z.infer<typeof Scene>;
 export type BoardScene = z.infer<typeof BoardScene>;
 export type TitleScene = z.infer<typeof TitleScene>;
+export type MediaScene = z.infer<typeof MediaScene>;
+export type NumbersScene = z.infer<typeof NumbersScene>;
+export type SourceScene = z.infer<typeof SourceScene>;
+export type TalkScene = z.infer<typeof TalkScene>;
+
+/** What a scene is called in the recording page and progress messages. */
+export function sceneName(sc: { kind: string; id: string; title?: string; heading?: string; caption?: string }): string {
+  if (sc.kind === 'title') return sc.title ?? sc.id;
+  return sc.heading ?? sc.caption ?? sc.id;
+}
+
+export const GRADES = ['warm', 'neutral', 'film'] as const;
+export type Grade = (typeof GRADES)[number];
 
 export const VideoSpec = z.object({
   id: Id,
@@ -324,10 +467,25 @@ export const VideoSpec = z.object({
   /** Spoken replacements, e.g. { "PostgreSQL": "post-gress Q L", "K8s": "Kubernetes" }. Captions still show the key. */
   pronounce: z.record(z.string()).default({}),
   music: z.object({ src: z.string(), volume: z.number().min(0).max(1).default(0.12) }).strict().optional(),
+  /** Optional atmospheric background plate (Nano Banana 3 image or muted Omni/Veo clip) rendered behind boards and titles. */
+  backdrop: z.object({
+    src: z.string().min(1),
+    type: z.enum(['image', 'video']).optional(),
+    opacity: z.number().min(0.05).max(0.8).default(0.28),
+    blur: z.number().min(0).max(24).default(6),
+  }).strict().optional(),
   /** Set by the pipeline, not the writer: the narrator records their face, shown in a circle in the bottom-right corner, so the board keeps that corner clear. */
   presenter: z.boolean().optional(),
   /** Requested length; the validator rejects videos more than 20% off (warns beyond 10%). */
   targetSeconds: z.number().positive().optional(),
+  /** Story mode: the owner's photos and clips (set by the pipeline; the writer refers to them by id). */
+  assets: z.array(Asset).max(30).default([]),
+  /** Story mode: the owner's own numbers, one per line ("80 students attended"). Every counter must come from here. */
+  facts: z.array(z.string()).max(30).default([]),
+  /** Story mode: the colour grade that unifies phone photos shot in different light. */
+  grade: z.enum(GRADES).optional(),
+  /** Proof style: the pages the video quotes (the pipeline adds the screenshots). */
+  sources: z.array(SourceDoc).max(8).default([]),
   scenes: z.array(Scene).min(1),
 }).strict();
 export type VideoSpec = z.infer<typeof VideoSpec>;

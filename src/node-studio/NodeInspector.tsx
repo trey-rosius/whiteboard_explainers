@@ -22,8 +22,10 @@ export interface NodeInspectorProps {
   busy: string;
   onChangeNode: (updated: StudioNode) => void;
   onSave: () => Promise<boolean>;
-  onRunNode: (nodeId: string) => Promise<void>;
+  onRunNode: (nodeId: string, force?: boolean) => Promise<void>;
   onRunFromNode: (nodeId: string) => Promise<void>;
+  onGeneratePrompt: (nodeId: string) => Promise<void>;
+  onUploadAsset: (nodeId: string, file: File) => Promise<void>;
   onOpenRecorder: () => void;
   onClose: () => void;
 }
@@ -57,6 +59,7 @@ const PROVIDER_CATALOG: Record<StudioNodeKind, Array<{ provider: string; models:
   ],
   music: [
     { provider: 'lyria-3', models: ['lyria-3'] },
+    { provider: 'upload', models: ['custom-audio'] },
     { provider: 's3-library', models: ['s3-track', 'none'] },
     { provider: 'static', models: ['static-track'] },
     { provider: 'none', models: ['none'] },
@@ -95,11 +98,15 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   onSave,
   onRunNode,
   onRunFromNode,
+  onGeneratePrompt,
+  onUploadAsset,
   onOpenRecorder,
   onClose,
 }) => {
   const [tab, setTab] = useState<'config' | 'artifacts'>('config');
   const [jsonMode, setJsonMode] = useState(false);
+  const [copiedPrompt, setCopiedPrompt] = useState(false);
+  const [uploading, setUploading] = useState(false);
   const [rawJson, setRawJson] = useState(() => JSON.stringify(node.config, null, 2));
   const [jsonError, setJsonError] = useState('');
   const [artifactState, setArtifactState] = useState<{ loading: boolean; error: string; data: ArtifactResponse | null }>({
@@ -490,7 +497,16 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                         <select
                           className={inputCls}
                           value={node.config.mode}
-                          onChange={(e) => patchConfig({ mode: e.target.value })}
+                          onChange={(e) => {
+                            const mode = e.target.value;
+                            if (mode === 'textures') {
+                              onChangeNode({ ...node, provider: 'nano-banana-3', model: 'nano-banana-3', config: { ...node.config, mode: 'textures', blendMode: node.config.blendMode ?? 'backdrop' } });
+                            } else if (mode === 'b-roll') {
+                              onChangeNode({ ...node, provider: 'omni-veo', model: 'veo-3-4k', config: { ...node.config, mode: 'b-roll', blendMode: node.config.blendMode ?? 'cutaway' } });
+                            } else {
+                              patchConfig({ mode });
+                            }
+                          }}
                         >
                           <option value="whiteboard-dsl">Whiteboard DSL</option>
                           <option value="textures">Textures (Nano Banana 3)</option>
@@ -511,6 +527,17 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       </div>
                     </div>
                     <div>
+                      <label className={labelCls}>Blend Mode (Board Safety)</label>
+                      <select
+                        className={inputCls}
+                        value={node.config.blendMode ?? (node.provider === 'omni-veo' ? 'cutaway' : 'backdrop')}
+                        onChange={(e) => patchConfig({ blendMode: e.target.value })}
+                      >
+                        <option value="backdrop">Backdrop — dimmed/blurred plate behind boards & titles</option>
+                        <option value="cutaway">Cutaway — media/numbers/title slots only (boards untouched)</option>
+                      </select>
+                    </div>
+                    <div>
                       <label className={labelCls}>Theme</label>
                       <select
                         className={inputCls}
@@ -527,14 +554,57 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       </select>
                     </div>
                     <div>
-                      <label className={labelCls}>Prompt / Style Override</label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className={labelCls}>Ultra Prompt (Nano Banana 3 / Veo)</label>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const p = node.config.generatedPrompt ?? node.config.promptOverride ?? '';
+                              if (!p) return;
+                              navigator.clipboard?.writeText(p).catch(() => {});
+                              setCopiedPrompt(true);
+                              setTimeout(() => setCopiedPrompt(false), 1800);
+                            }}
+                            className="text-[10px] font-mono text-sky-400 hover:text-sky-300"
+                          >
+                            {copiedPrompt ? '✓ Copied!' : 'Copy Prompt'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!!busy}
+                            onClick={() => runWithAutoSave(onGeneratePrompt)}
+                            className="text-[10px] font-mono text-orange-300 hover:text-orange-200 disabled:opacity-40"
+                          >
+                            {busy === 'prompt' ? 'Generating…' : '↻ Regenerate'}
+                          </button>
+                        </div>
+                      </div>
                       <textarea
-                        rows={3}
+                        rows={4}
                         className={inputCls}
-                        placeholder="Optional visual style prompt for Nano Banana 3 / Veo..."
-                        value={node.config.promptOverride ?? ''}
-                        onChange={(e) => patchConfig({ promptOverride: e.target.value || undefined })}
+                        placeholder="Prompt generated for Nano Banana 3 / Omni-Veo..."
+                        value={node.config.generatedPrompt ?? node.config.promptOverride ?? ''}
+                        onChange={(e) => patchConfig({ generatedPrompt: e.target.value || undefined, promptOverride: e.target.value || undefined })}
                       />
+                    </div>
+                    <div>
+                      <label className={labelCls}>Upload Asset (.png / .jpg / .webp / .mp4)</label>
+                      <label className="block rounded-xl border border-dashed border-zinc-700 hover:border-zinc-500 bg-black/60 px-3 py-3 text-center text-xs font-mono text-zinc-400 hover:text-zinc-200 cursor-pointer transition">
+                        <input
+                          type="file"
+                          accept="image/png,image/jpeg,image/webp,video/mp4,video/webm,.png,.jpg,.jpeg,.webp,.mp4,.webm"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!f) return;
+                            setUploading(true);
+                            try { await onUploadAsset(node.id, f); } finally { setUploading(false); }
+                          }}
+                        />
+                        {uploading ? '⏳ Uploading to S3…' : node.config.uploadedFilename ? `Attached: ${node.config.uploadedFilename} (click to replace)` : 'Click or drop visual file to attach'}
+                      </label>
                     </div>
                   </>
                 )}
@@ -562,14 +632,57 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                       </select>
                     </div>
                     <div>
-                      <label className={labelCls}>Mood / Lyria 3 Prompt</label>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className={labelCls}>Lyria 3 Soundtrack Prompt</label>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const p = node.config.generatedPrompt ?? node.config.prompt ?? '';
+                              if (!p) return;
+                              navigator.clipboard?.writeText(p).catch(() => {});
+                              setCopiedPrompt(true);
+                              setTimeout(() => setCopiedPrompt(false), 1800);
+                            }}
+                            className="text-[10px] font-mono text-sky-400 hover:text-sky-300"
+                          >
+                            {copiedPrompt ? '✓ Copied!' : 'Copy Prompt'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={!!busy}
+                            onClick={() => runWithAutoSave(onGeneratePrompt)}
+                            className="text-[10px] font-mono text-orange-300 hover:text-orange-200 disabled:opacity-40"
+                          >
+                            {busy === 'prompt' ? 'Generating…' : '↻ Regenerate'}
+                          </button>
+                        </div>
+                      </div>
                       <textarea
-                        rows={3}
+                        rows={4}
                         className={inputCls}
-                        placeholder="e.g. subtle ambient lo-fi synth pulse for tech explainer"
-                        value={node.config.prompt ?? ''}
-                        onChange={(e) => patchConfig({ prompt: e.target.value || undefined })}
+                        placeholder="e.g. 30-second subtle ambient lo-fi synth pulse for tech explainer"
+                        value={node.config.generatedPrompt ?? node.config.prompt ?? ''}
+                        onChange={(e) => patchConfig({ generatedPrompt: e.target.value || undefined, prompt: e.target.value || undefined })}
                       />
+                    </div>
+                    <div>
+                      <label className={labelCls}>Upload Track (.wav / .mp3 / .m4a / .mp4)</label>
+                      <label className="block rounded-xl border border-dashed border-zinc-700 hover:border-zinc-500 bg-black/60 px-3 py-3 text-center text-xs font-mono text-zinc-400 hover:text-zinc-200 cursor-pointer transition">
+                        <input
+                          type="file"
+                          accept="audio/wav,audio/mpeg,audio/mp4,video/mp4,.wav,.mp3,.m4a,.mp4"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            if (!f) return;
+                            setUploading(true);
+                            try { await onUploadAsset(node.id, f); } finally { setUploading(false); }
+                          }}
+                        />
+                        {uploading ? '⏳ Uploading to S3…' : node.config.uploadedFilename ? `Attached: ${node.config.uploadedFilename} (click to replace)` : 'Click or drop audio track to attach'}
+                      </label>
                     </div>
                   </>
                 )}

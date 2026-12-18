@@ -53,13 +53,60 @@ export type PlanAction = Step & {
 export interface CaptionWord { text: string; startFrame: number; endFrame: number; key?: boolean }
 export interface CaptionChunk { startFrame: number; endFrame: number; words: CaptionWord[] }
 
+/** A photo or clip on screen (story mode), fully resolved for the renderer. */
+export interface PlanMedia {
+  src: string;
+  type: 'image' | 'video';
+  width: number;
+  height: number;
+  move: 'push-in' | 'pull-out' | 'pan-left' | 'pan-right' | 'hold';
+  /** Normalised focal point. */
+  focus: [number, number];
+  fit: 'cover' | 'fill';
+  overlay?: string;
+  caption?: string;
+  /** Clips: frame of the proxy to start from, and how many frames it has from there. */
+  trimFrames: number;
+  clipFrames?: number;
+  posterSrc?: string;
+}
+
+/** One source card: a screenshot cropped around the quote (or, without one, the quote typeset). */
+export interface PlanSourceCard {
+  label: string;
+  site: string;
+  title?: string;
+  quote?: string;
+  /** No screenshot: draw the typeset card. */
+  fallback: boolean;
+  src?: string;
+  /** Screenshot size in CSS pixels, and the quote's line boxes in it (0..1). */
+  width: number;
+  height: number;
+  boxes: Array<[number, number, number, number]>;
+  /** An uploaded screenshot: shown whole, the card shaped to it. */
+  whole?: boolean;
+  enterFrame: number;
+  highlightFrame: number;
+  /** Degrees; alternates so stacked cards look laid down by hand. */
+  tilt: number;
+}
+
+export interface PlanCounter { value: number; prefix?: string; suffix?: string; label: string; frame: number }
+
 export interface PlanScene {
   id: string;
-  kind: 'title' | 'board';
+  kind: 'title' | 'board' | 'media' | 'numbers' | 'source' | 'talk';
   durationInFrames: number;
   fadeIn: boolean;
   fadeOut: boolean;
+  /** Story mode: this scene cross-dissolves from the previous one (which keeps playing under it) instead of cutting or fading through black. */
+  dissolve?: boolean;
   title?: { kicker?: string; title: string; subtitle?: string; style?: TitleStyle; icon?: string };
+  media?: PlanMedia;
+  numbers?: { heading?: string; items: PlanCounter[]; backdrop?: PlanMedia };
+  source?: { cards: PlanSourceCard[] };
+  talk?: { overlay?: string };
   heading?: string;
   headingStatic: boolean;
   audio?: { src: string; startFrame: number };
@@ -95,6 +142,10 @@ export interface RenderPlan {
   /** Frames of the closing card after the last scene (included in totalFrames). */
   endFrames?: number;
   music?: { src: string; volume: number };
+  /** Atmospheric background plate (image or muted video) rendered dimmed/blurred behind animated boards and titles. */
+  backdrop?: { src: string; type?: 'image' | 'video'; opacity?: number; blur?: number };
+  /** Story mode: the colour grade applied to every photo and clip. */
+  grade?: 'warm' | 'neutral' | 'film';
   scenes: PlanScene[];
   totalFrames: number;
 }

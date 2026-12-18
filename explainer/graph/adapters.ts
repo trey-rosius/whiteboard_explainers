@@ -36,6 +36,14 @@ export interface NodeExecutionDelegates {
     store: GraphArtifactStore;
     cacheKey: string;
   }) => Promise<{ data: Record<string, unknown>; artifacts?: NodeArtifactRef[] }>;
+  generatePrompt?: (args: {
+    toolTarget: 'nano-banana-3' | 'omni-veo' | 'lyria-3';
+    topic: string;
+    script: string;
+    aspectRatio: '9:16' | '16:9';
+    theme: string;
+    userHint?: string;
+  }) => Promise<string>;
 }
 
 export interface NodeExecutionContext {
@@ -327,12 +335,89 @@ const voiceSelfExecutor: NodeExecutor<Extract<StudioNode, { kind: 'voice' }>> = 
   },
 };
 
+const MUSIC_VOLUME_BY_LEVEL: Record<'soft' | 'medium' | 'loud', number> = {
+  soft: 0.1,
+  medium: 0.18,
+  loud: 0.28,
+};
+
+function synthesizeUltraPrompt(args: {
+  toolTarget: 'nano-banana-3' | 'omni-veo' | 'lyria-3';
+  topic: string;
+  script: string;
+  aspectRatio: '9:16' | '16:9';
+  theme: string;
+  userHint?: string;
+}): string {
+  const { toolTarget, topic, script, aspectRatio, theme, userHint } = args;
+  const excerpt = script.replace(/\{[^}]*\}/g, '').replace(/\s+/g, ' ').trim().slice(0, 220);
+  const hint = userHint?.trim() ? ` Additional direction: ${userHint.trim()}.` : '';
+  const isSecurity = /\b(security|breach|hijack|attack|pqc|quantum|crypt|zero[- ]trust|malware|threat|token|secret)\b/i.test(
+    `${topic} ${excerpt}`,
+  );
+
+  if (toolTarget === 'nano-banana-3') {
+    const orient = aspectRatio === '9:16' ? 'vertical 9:16 portrait' : 'widescreen 16:9 landscape';
+    return `Create a high-contrast ${orient} background plate and stylized technical texture for an explainer on "${topic}" (theme: ${theme}). Deep obsidian dark surface with subtle ${isSecurity ? 'coral-red and cyan' : 'warm amber and sky-cyan'} rim lighting, generous clean negative space in the center and lower third for Remotion typography and vector diagrams.${hint} Strictly no embedded text, no letters, no logos, and no watermarks.`;
+  }
+
+  if (toolTarget === 'omni-veo') {
+    const orient = aspectRatio === '9:16' ? 'vertical 9:16' : 'widescreen 16:9';
+    return `6-second SILENT cinematic ${orient} B-roll shot visually representing "${topic}". Subject: sleek macro view of ${isSecurity ? 'dark glowing fiber-optic security conduits, subtle lattice circuits, and encrypted data nodes' : 'luminous dark glass architectural circuits and subtle flowing light particles'} with clean negative space in the center for overlay diagrams. Mood: moody studio lighting, ultra-smooth slow push-in camera motion, seamless ambient visual motion.${hint} SILENT visual-only B-roll: strictly NO speech, NO voiceover, NO narration, NO dialogue, NO talking, and NO sound effects. No text overlays, no UI captions, no watermarks.`;
+  }
+
+  const mood = isSecurity
+    ? 'tense cyber-synth underscore, 94-102 BPM, deep sub-bass pulse, muted arpeggiated analog synth, subtle metallic percussion'
+    : 'sleek minimal ambient electronic bed, 86-94 BPM, warm felt synth pads, soft plucked Rhodes/arpeggio, gentle rhythmic pulse';
+  return `30-second instrumental background soundtrack for a technical explainer on "${topic}". Style: ${mood}. Emotional arc: curious opening that builds steady forward momentum without overpowering speech.${hint} Instrumental only, no vocals, no abrupt drops, clean mix bed for voiceover.`;
+}
+
+async function resolvePrompt(
+  ctx: NodeExecutionContext,
+  args: Parameters<typeof synthesizeUltraPrompt>[0],
+): Promise<string> {
+  if (ctx.delegates?.generatePrompt) {
+    try {
+      const llmPrompt = (await ctx.delegates.generatePrompt(args)).trim();
+      if (llmPrompt) return llmPrompt;
+    } catch {
+      // Fall back to deterministic template if LLM is unavailable offline.
+    }
+  }
+  return synthesizeUltraPrompt(args);
+}
+
+const defaultVisualBlendMode = (provider: string, configured?: 'backdrop' | 'cutaway'): 'backdrop' | 'cutaway' =>
+  configured ?? (provider === 'omni-veo' ? 'cutaway' : 'backdrop');
+
 const visualPassThroughExecutor: NodeExecutor<Extract<StudioNode, { kind: 'visual' }>> = {
-  async execute(node) {
+  async execute(node, _upstream, ctx) {
+    const blendMode = defaultVisualBlendMode(node.provider, node.config.blendMode);
+    if (node.config.uploadedAssetKey) {
+      const url = await ctx.store.getSignedArtifactUrl(node.config.uploadedAssetKey);
+      const name = node.config.uploadedFilename ?? node.config.uploadedAssetKey.split('/').pop() ?? 'visual-asset';
+      const contentType = node.config.uploadedContentType ?? (name.endsWith('.mp4') ? 'video/mp4' : 'image/png');
+      return {
+        status: 'done',
+        data: {
+          provider: node.provider,
+          mode: node.config.mode,
+          blendMode,
+          theme: node.config.theme,
+          resolution: node.config.resolution,
+          uploadedAssetKey: node.config.uploadedAssetKey,
+          previewUrl: url,
+          generatedPrompt: node.config.generatedPrompt ?? node.config.promptOverride ?? null,
+          assets: [{ key: node.config.uploadedAssetKey, name, contentType, url, blendMode }],
+        },
+        artifacts: [{ name, key: node.config.uploadedAssetKey, contentType, url }],
+      };
+    }
     return {
       data: {
         provider: node.provider,
         mode: node.config.mode,
+        blendMode,
         theme: node.config.theme,
         resolution: node.config.resolution,
         assets: [],
@@ -341,67 +426,136 @@ const visualPassThroughExecutor: NodeExecutor<Extract<StudioNode, { kind: 'visua
   },
 };
 
-/** Phase 4 placeholder stub for Nano Banana 3 texture/asset generation. */
-const visualNanoBanana3Stub: NodeExecutor<Extract<StudioNode, { kind: 'visual' }>> = {
-  async execute(node) {
+/** Ultra Bridge adapter for Nano Banana 3: synthesizes copy-ready prompt & pauses until asset is dropped. */
+const visualNanoBanana3Executor: NodeExecutor<Extract<StudioNode, { kind: 'visual' }>> = {
+  async execute(node, upstream, ctx) {
+    if (node.config.uploadedAssetKey) {
+      return visualPassThroughExecutor.execute(node, upstream, ctx);
+    }
+    const src = findUpstreamByKind(upstream, 'source');
+    const scr = findUpstreamByKind(upstream, 'script');
+    const sb = findUpstreamByKind(upstream, 'storyboard');
+    const aspectRatio = (sb?.data?.format === '16:9' ? '16:9' : ctx.job?.format ?? '9:16') as '9:16' | '16:9';
+    const generatedPrompt = await resolvePrompt(ctx, {
+      toolTarget: 'nano-banana-3',
+      topic: String(src?.data?.topic ?? ctx.job?.topic ?? 'Technical Explainer'),
+      script: String(scr?.data?.script ?? ctx.job?.script ?? ''),
+      aspectRatio,
+      theme: String(node.config.theme === 'auto' ? sb?.data?.theme ?? 'chalkboard' : node.config.theme),
+      userHint: node.config.promptOverride,
+    });
     return {
+      status: 'awaiting-input',
       data: {
         provider: 'nano-banana-3',
         model: node.model,
-        stub: true,
-        mode: node.config.mode,
-        resolution: node.config.resolution,
-        promptOverride: node.config.promptOverride ?? null,
-        assets: [],
-        note: 'Nano Banana 3 live adapter scheduled for Phase 4.',
+        toolTarget: 'nano-banana-3',
+        aspectRatio,
+        generatedPrompt,
+        awaitingUpload: true,
+        acceptedMimeTypes: ['image/png', 'image/jpeg', 'image/webp'],
       },
     };
   },
 };
 
-/** Phase 4 placeholder stub for Omni / Veo 4K B-roll generation. */
-const visualOmniVeoStub: NodeExecutor<Extract<StudioNode, { kind: 'visual' }>> = {
-  async execute(node) {
+/** Ultra Bridge adapter for Omni / Veo 4K B-Roll: synthesizes copy-ready prompt & pauses until clip is dropped. */
+const visualOmniVeoExecutor: NodeExecutor<Extract<StudioNode, { kind: 'visual' }>> = {
+  async execute(node, upstream, ctx) {
+    if (node.config.uploadedAssetKey) {
+      return visualPassThroughExecutor.execute(node, upstream, ctx);
+    }
+    const src = findUpstreamByKind(upstream, 'source');
+    const scr = findUpstreamByKind(upstream, 'script');
+    const sb = findUpstreamByKind(upstream, 'storyboard');
+    const aspectRatio = (sb?.data?.format === '16:9' ? '16:9' : ctx.job?.format ?? '9:16') as '9:16' | '16:9';
+    const generatedPrompt = await resolvePrompt(ctx, {
+      toolTarget: 'omni-veo',
+      topic: String(src?.data?.topic ?? ctx.job?.topic ?? 'Technical Explainer'),
+      script: String(scr?.data?.script ?? ctx.job?.script ?? ''),
+      aspectRatio,
+      theme: String(node.config.theme === 'auto' ? sb?.data?.theme ?? 'chalkboard' : node.config.theme),
+      userHint: node.config.promptOverride,
+    });
     return {
+      status: 'awaiting-input',
       data: {
         provider: 'omni-veo',
         model: node.model,
-        stub: true,
-        mode: node.config.mode,
-        resolution: node.config.resolution,
-        promptOverride: node.config.promptOverride ?? null,
-        clips: [],
-        note: 'Omni/Veo 4K B-roll live adapter scheduled for Phase 4.',
+        toolTarget: 'omni-veo',
+        aspectRatio,
+        generatedPrompt,
+        awaitingUpload: true,
+        acceptedMimeTypes: ['video/mp4', 'video/webm'],
       },
     };
   },
 };
 
 const musicPassThroughExecutor: NodeExecutor<Extract<StudioNode, { kind: 'music' }>> = {
-  async execute(node) {
+  async execute(node, _upstream, ctx) {
+    const assetKey = node.config.uploadedAssetKey ?? node.config.musicKey;
+    if (assetKey) {
+      const url = await ctx.store.getSignedArtifactUrl(assetKey);
+      const name = node.config.uploadedFilename ?? assetKey.split('/').pop() ?? 'background-music.wav';
+      const contentType = node.config.uploadedContentType ?? (name.endsWith('.mp3') ? 'audio/mpeg' : 'audio/wav');
+      return {
+        status: 'done',
+        data: {
+          provider: node.provider,
+          enabled: true,
+          level: node.config.level,
+          musicKey: assetKey,
+          uploadedAssetKey: assetKey,
+          previewUrl: url,
+          volume: MUSIC_VOLUME_BY_LEVEL[node.config.level] ?? 0.12,
+          generatedPrompt: node.config.generatedPrompt ?? node.config.prompt ?? null,
+        },
+        artifacts: [{ name, key: assetKey, contentType, url }],
+      };
+    }
     return {
       data: {
         provider: node.provider,
         enabled: node.config.enabled,
         level: node.config.level,
-        musicKey: node.config.musicKey ?? null,
+        musicKey: null,
+        volume: MUSIC_VOLUME_BY_LEVEL[node.config.level] ?? 0.12,
       },
     };
   },
 };
 
-/** Phase 4 placeholder stub for Lyria 3 background music synthesis. */
-const musicLyria3Stub: NodeExecutor<Extract<StudioNode, { kind: 'music' }>> = {
-  async execute(node) {
+/** Ultra Bridge adapter for Lyria 3 Music: synthesizes 30s instrumental prompt & pauses until track is dropped. */
+const musicLyria3Executor: NodeExecutor<Extract<StudioNode, { kind: 'music' }>> = {
+  async execute(node, upstream, ctx) {
+    if (node.config.uploadedAssetKey || node.config.musicKey) {
+      return musicPassThroughExecutor.execute(node, upstream, ctx);
+    }
+    const src = findUpstreamByKind(upstream, 'source');
+    const scr = findUpstreamByKind(upstream, 'script');
+    const sb = findUpstreamByKind(upstream, 'storyboard');
+    const aspectRatio = (sb?.data?.format === '16:9' ? '16:9' : ctx.job?.format ?? '9:16') as '9:16' | '16:9';
+    const generatedPrompt = await resolvePrompt(ctx, {
+      toolTarget: 'lyria-3',
+      topic: String(src?.data?.topic ?? ctx.job?.topic ?? 'Technical Explainer'),
+      script: String(scr?.data?.script ?? ctx.job?.script ?? ''),
+      aspectRatio,
+      theme: String(sb?.data?.theme ?? 'chalkboard'),
+      userHint: node.config.prompt,
+    });
     return {
+      status: 'awaiting-input',
       data: {
         provider: 'lyria-3',
         model: node.model,
-        stub: true,
-        enabled: node.config.enabled,
+        toolTarget: 'lyria-3',
+        aspectRatio,
+        enabled: true,
         level: node.config.level,
-        prompt: node.config.prompt ?? null,
-        note: 'Lyria 3 live music adapter scheduled for Phase 4.',
+        generatedPrompt,
+        awaitingUpload: true,
+        acceptedMimeTypes: ['audio/wav', 'audio/mpeg', 'audio/mp4'],
       },
     };
   },
@@ -411,18 +565,103 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
   async execute(node, upstream, ctx) {
     const sb = findUpstreamByKind(upstream, 'storyboard');
     const voice = findUpstreamByKind(upstream, 'voice');
-    const visual = findUpstreamByKind(upstream, 'visual');
+    const visualNodes = Object.values(upstream).filter((u) => u.kind === 'visual');
     const music = findUpstreamByKind(upstream, 'music');
+
+    // Collect any uploaded music track from upstream music node
+    const musicKey =
+      (typeof music?.data?.uploadedAssetKey === 'string' && music.data.uploadedAssetKey) ||
+      (typeof music?.data?.musicKey === 'string' && music.data.musicKey) ||
+      music?.artifacts?.find((a) => a.contentType.startsWith('audio/') || a.contentType === 'video/mp4')?.key;
+    const musicUrl = musicKey ? await ctx.store.getSignedArtifactUrl(musicKey) : undefined;
+    const musicVolume =
+      typeof music?.data?.volume === 'number'
+        ? music.data.volume
+        : MUSIC_VOLUME_BY_LEVEL[(music?.data?.level as 'soft' | 'medium' | 'loud') ?? 'soft'] ?? 0.12;
+
+    // Collect any uploaded visual assets (.png / .jpg / .mp4) from upstream visual node(s).
+    // Board scenes (elements + cue steps) are NEVER overwritten or replaced:
+    // - blendMode === 'backdrop' (default for nano-banana-3): sets dimmed/blurred `spec.backdrop` behind boards & titles.
+    // - blendMode === 'cutaway' (default for omni-veo): adds asset to `spec.assets` and attaches only to non-board slots (numbers/media).
+    const injectedVisuals: Array<{ id: string; key: string; type: 'image' | 'video'; width: number; height: number; src: string; blendMode: 'backdrop' | 'cutaway' }> = [];
+    let backdropPlate: { src: string; type: 'image' | 'video'; opacity: number; blur: number } | undefined;
+
+    for (const v of visualNodes) {
+      const blendMode = defaultVisualBlendMode(v.provider, v.data?.blendMode as 'backdrop' | 'cutaway' | undefined);
+      const arts = v.artifacts ?? [];
+      for (let i = 0; i < arts.length; i++) {
+        const a = arts[i];
+        if (!a.contentType.startsWith('image/') && !a.contentType.startsWith('video/')) continue;
+        const srcUrl = a.url ?? (await ctx.store.getSignedArtifactUrl(a.key));
+        const isVert = node.config.format === '9:16';
+        const isVideo = a.contentType.startsWith('video/');
+        const assetEntry = {
+          id: `${v.nodeId}-${i + 1}`.toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 32),
+          key: a.key,
+          type: (isVideo ? 'video' : 'image') as 'image' | 'video',
+          width: isVert ? 1080 : 1920,
+          height: isVert ? 1920 : 1080,
+          src: srcUrl,
+          blendMode,
+        };
+        injectedVisuals.push(assetEntry);
+        if (blendMode === 'backdrop' && !backdropPlate) {
+          backdropPlate = { src: srcUrl, type: isVideo ? 'video' : 'image', opacity: isVideo ? 0.34 : 0.28, blur: isVideo ? 2 : 6 };
+        }
+      }
+    }
 
     const rawSpec = sb?.data?.spec;
     let plan: RenderPlan | null = null;
     let compileIssues: Array<{ code: string; message: string }> = [];
 
-    if (rawSpec) {
+    // If this job already has a timed, voiced `plan.json` in S3 (Phase 1 finished video),
+    // preserve its exact Young Jamal audio + word timings + animated boards, and layer on
+    // the Node Studio's uploaded backdrop / music / caption overrides!
+    const existingPlan = !rawSpec ? await ctx.store.readJobJson<RenderPlan>(ctx.jobId, 'plan.json') : null;
+    if (existingPlan && Array.isArray(existingPlan.scenes) && existingPlan.scenes.length > 0) {
+      // Refresh presigned URLs for any S3-backed scene audio if it was previously presigned or relative
+      const scenes = await Promise.all(
+        existingPlan.scenes.map(async (sc) => {
+          if (!sc.audio?.src) return sc;
+          const m = sc.audio.src.match(/explainer\/[^?]+/);
+          if (m && /^https?:\/\//.test(sc.audio.src) && sc.audio.src.includes('X-Amz-Signature')) {
+            return { ...sc, audio: { ...sc.audio, src: await ctx.store.getSignedArtifactUrl(decodeURIComponent(m[0])) } };
+          }
+          return sc;
+        }),
+      );
+      plan = {
+        ...existingPlan,
+        scenes,
+        ...(node.config.captions !== 'auto' ? { captions: node.config.captions } : {}),
+        ...(musicUrl ? { music: { src: musicUrl, volume: musicVolume } } : existingPlan.music ? { music: existingPlan.music } : {}),
+        ...(backdropPlate ? { backdrop: backdropPlate } : {}),
+      };
+    } else if (rawSpec) {
+      const existingAssets = Array.isArray((rawSpec as any).assets) ? (rawSpec as any).assets : [];
+      const cutawayAssets = injectedVisuals.filter((iv) => iv.blendMode === 'cutaway');
+      const mergedAssets = [
+        ...existingAssets,
+        ...injectedVisuals
+          .filter((iv) => !existingAssets.some((ea: any) => ea.id === iv.id))
+          .map(({ blendMode: _bm, ...asset }) => asset),
+      ];
+      // Cutaway clips only attach to `numbers` scenes missing a backdrop asset — never to `board` scenes!
+      const rawScenes = Array.isArray((rawSpec as any).scenes) ? (rawSpec as any).scenes : [];
+      const scenes = cutawayAssets.length
+        ? rawScenes.map((sc: any) =>
+            sc.kind === 'numbers' && !sc.asset ? { ...sc, asset: cutawayAssets[0].id } : sc,
+          )
+        : rawScenes;
       const parsedSpec = VideoSpec.parse({
         ...(rawSpec as Record<string, unknown>),
         format: node.config.format,
         ...(node.config.captions !== 'auto' ? { captions: node.config.captions } : {}),
+        ...(musicUrl ? { music: { src: musicUrl, volume: musicVolume } } : {}),
+        ...(backdropPlate ? { backdrop: backdropPlate } : {}),
+        assets: mergedAssets,
+        scenes,
       });
       const compiled = compile(parsedSpec);
       plan = compiled.plan;
@@ -464,9 +703,12 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
         totalFrames: plan?.totalFrames ?? 0,
         sceneCount: plan?.scenes.length ?? 0,
         compileIssues,
+        injectedMusic: musicUrl ? { key: musicKey, src: musicUrl, volume: musicVolume } : null,
+        injectedBackdrop: backdropPlate ?? null,
+        injectedVisuals: injectedVisuals.map((v) => ({ id: v.id, key: v.key, type: v.type, blendMode: v.blendMode })),
         inputs: {
           voiceCacheKey: voice?.cacheKey ?? null,
-          visualCacheKey: visual?.cacheKey ?? null,
+          visualCacheKeys: visualNodes.map((v) => v.cacheKey),
           musicCacheKey: music?.cacheKey ?? null,
         },
       },
@@ -498,14 +740,15 @@ export function createDefaultAdapterRegistry(): AdapterRegistry {
     .register('visual', 'none', visualPassThroughExecutor)
     .register('visual', 'upload', visualPassThroughExecutor)
     .register('visual', 'remotion-vector', visualPassThroughExecutor)
-    .register('visual', 'nano-banana-3', visualNanoBanana3Stub)
-    .register('visual', 'omni-veo', visualOmniVeoStub)
+    .register('visual', 'nano-banana-3', visualNanoBanana3Executor)
+    .register('visual', 'omni-veo', visualOmniVeoExecutor)
     // music
     .register('music', 'mock', musicPassThroughExecutor)
     .register('music', 'none', musicPassThroughExecutor)
     .register('music', 'static', musicPassThroughExecutor)
+    .register('music', 'upload', musicPassThroughExecutor)
     .register('music', 's3-library', musicPassThroughExecutor)
-    .register('music', 'lyria-3', musicLyria3Stub)
+    .register('music', 'lyria-3', musicLyria3Executor)
     // render
     .register('render', 'mock', renderExecutor)
     .register('render', 'remotion-lambda', renderExecutor);
