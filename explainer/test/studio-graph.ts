@@ -153,4 +153,35 @@ assert.equal(fromRender.edges.length, 0);
 assert.throws(() => getSubgraphFromNode(overnightGraph, 'nonexistent'), /Unknown start node/i);
 pass('getSubgraphFromNode slices downstream subgraphs accurately');
 
+// 8. Branched A/B graph with multiple nodes of the same kind (2 voices, 2 renders)
+const branchedGraph = StudioGraphSchema.parse({
+  ...overnightGraph,
+  nodes: [
+    ...overnightGraph.nodes,
+    {
+      ...overnightGraph.nodes.find((n) => n.id === 'voice')!,
+      id: 'voice-b',
+      label: 'Voice B (Self)',
+      provider: 'self',
+      model: 'browser-mic',
+      position: { x: 960, y: -120 },
+    },
+    {
+      ...overnightGraph.nodes.find((n) => n.id === 'render')!,
+      id: 'render-b',
+      label: 'Render B (16:9)',
+      position: { x: 1280, y: -120 },
+    },
+  ],
+  edges: [
+    ...overnightGraph.edges,
+    { id: 'e-sb-voice-b', from: 'storyboard', to: 'voice-b', sourceHandle: 'spec', targetHandle: 'spec' },
+    { id: 'e-voice-b-render-b', from: 'voice-b', to: 'render-b', sourceHandle: 'audio', targetHandle: 'audio' },
+  ],
+});
+const branchedLayers = topologicalLayers(branchedGraph);
+assert.equal(branchedLayers[3].length, 4); // voice, visual, music, voice-b
+assert.equal(branchedLayers[4].length, 2); // render, render-b
+pass('StudioGraph supports multiple branched nodes of the same kind with typed handles');
+
 console.log('studio-graph: ok');

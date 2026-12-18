@@ -14,8 +14,11 @@ export function mixToMono(channels: Float32Array[]): Float32Array {
   return out;
 }
 
-/** Removes silence at both ends, keeping a short natural margin. Quiet takes use a threshold relative to their peak. */
-export function trimSilence(s: Float32Array, rate = TAKE_SAMPLE_RATE, marginSec = 0.18): Float32Array {
+/**
+ * Removes silence at both ends, keeping a natural margin. Quiet takes use a threshold relative to their peak. The margin
+ * after the voice is longer: soft word endings ("s", "f", a trailing breath) sit below the threshold and must not be cut.
+ */
+export function trimSilence(s: Float32Array, rate = TAKE_SAMPLE_RATE, marginSec = 0.18, tailSec = 0.4): Float32Array {
   const win = Math.max(1, Math.floor(rate * 0.02));
   let peak = 0;
   for (let i = 0; i < s.length; i++) peak = Math.max(peak, Math.abs(s[i]));
@@ -31,8 +34,7 @@ export function trimSilence(s: Float32Array, rate = TAKE_SAMPLE_RATE, marginSec 
   if (a >= s.length) return s; // all silence: leave it for analyse() to report
   let b = s.length - win;
   while (b > a && !loud(b)) b -= win;
-  const margin = Math.floor(rate * marginSec);
-  return s.subarray(Math.max(0, a - margin), Math.min(s.length, b + win + margin));
+  return s.subarray(Math.max(0, a - Math.floor(rate * marginSec)), Math.min(s.length, b + win + Math.floor(rate * tailSec)));
 }
 
 /** Measures a take and says what's wrong with it, in words the user can act on. */

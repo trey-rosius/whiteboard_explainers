@@ -161,11 +161,16 @@ function startMeter(s: MediaStream) {
   meterStop = () => { cancelAnimationFrame(raf); ctx.close().catch(() => {}); };
 }
 
+/**
+ * Stop keeps listening for half a second: people press it as they say the last word, and the end of that word was
+ * being lost. The extra quiet is trimmed off afterwards.
+ */
 function stopRecording() {
   if (recorder && recorder.state !== 'inactive') {
     if (st.active) st.busy[st.active] = 'processing';
-    recorder.stop();
+    const take = recorder;
     draw();
+    setTimeout(() => { if (take.state !== 'inactive') take.stop(); }, 500);
   }
 }
 

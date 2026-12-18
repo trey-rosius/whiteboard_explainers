@@ -8,6 +8,7 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "resolveJsonModule": true,
+    "jsx": "react-jsx",
     "outDir": "build-temp"
   },
   "include": ["src/**/*", "aws-blocks/**/*"]

@@ -56,6 +56,13 @@ const passkeysWork = () => typeof PublicKeyCredential !== 'undefined' && !!navig
 // ─── The screen ──────────────────────────────────────────────────────────────────
 
 export async function requireSignIn(root: HTMLElement): Promise<void> {
+  // Allow instant offline preview of the Node Studio canvas on localhost without a Cognito user pool.
+  if (
+    (location.hostname === 'localhost' || location.hostname === '127.0.0.1') &&
+    location.hash.startsWith('#node-studio/demo')
+  ) {
+    return;
+  }
   let view: 'start' | 'code' | 'savePasskey' = 'start';
   let email = localStorage.getItem(EMAIL_KEY) ?? '';
   let changingEmail = !email;

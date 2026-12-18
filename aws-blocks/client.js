@@ -9,19 +9,25 @@ import { ApiNamespaceClient as __BLOCKS_ApiNamespaceClient__ } from '@aws-blocks
 import '@aws-blocks/bb-realtime/aws-middleware';
 
 export const ExplainerJobSchema = __BLOCKS_ApiNamespaceClient__('ExplainerJobSchema');
+export const NodeStatusEventSchema = __BLOCKS_ApiNamespaceClient__('NodeStatusEventSchema');
 export const PipelineEventSchema = __BLOCKS_ApiNamespaceClient__('PipelineEventSchema');
 export const ScheduledPostSchema = __BLOCKS_ApiNamespaceClient__('ScheduledPostSchema');
+export const StorySchema = __BLOCKS_ApiNamespaceClient__('StorySchema');
 export const authApi = __BLOCKS_ApiNamespaceClient__('authApi');
 export const calendar = __BLOCKS_ApiNamespaceClient__('calendar');
 export const explainer = __BLOCKS_ApiNamespaceClient__('explainer');
 export const normalizeTopic = __BLOCKS_ApiNamespaceClient__('normalizeTopic');
+export const studioGraph = __BLOCKS_ApiNamespaceClient__('studioGraph');
 
 export const generateClient = (config) => ({
     ExplainerJobSchema: __BLOCKS_ApiNamespaceClient__('ExplainerJobSchema', config),
+    NodeStatusEventSchema: __BLOCKS_ApiNamespaceClient__('NodeStatusEventSchema', config),
     PipelineEventSchema: __BLOCKS_ApiNamespaceClient__('PipelineEventSchema', config),
     ScheduledPostSchema: __BLOCKS_ApiNamespaceClient__('ScheduledPostSchema', config),
+    StorySchema: __BLOCKS_ApiNamespaceClient__('StorySchema', config),
     authApi: __BLOCKS_ApiNamespaceClient__('authApi', config),
     calendar: __BLOCKS_ApiNamespaceClient__('calendar', config),
     explainer: __BLOCKS_ApiNamespaceClient__('explainer', config),
     normalizeTopic: __BLOCKS_ApiNamespaceClient__('normalizeTopic', config),
+    studioGraph: __BLOCKS_ApiNamespaceClient__('studioGraph', config),
 });

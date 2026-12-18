@@ -13,6 +13,9 @@ import { LEVELS, LEVEL_META, isLevel, type Level } from '../explainer/engine/lev
 import { isSignedOutError, requireSignIn, signOut } from './signin';
 import { initRecorder, recorderView, stopRecorder, syncRecorder } from './recorder';
 import { attentionCount, calendarView, initCalendar, leaveCalendar, refreshAttention, syncCalendarRoute } from './calendar';
+import { startTour, tourSeen } from './tour';
+import { initStory, storyBlocker, storyFields, storyReady, submitStory } from './story';
+import { cropModal, initProof, proof, proofBlocker, proofFields, proofSources, resetProof } from './proof';
 import { html, render, nothing, type TemplateResult } from 'lit-html';
 import { unsafeSVG } from 'lit-html/directives/unsafe-svg.js';
 import { ArrowLeft, CalendarDays, Archive, AudioLines, Ban, CalendarPlus, Check, Clapperboard, ExternalLink, Globe, Plus, RotateCcw, ScanEye, Search, Sparkles, SquareTerminal, TriangleAlert, Webhook, X, LoaderCircle, Film, Trash2, Send } from 'lucide-static';
@@ -29,9 +32,9 @@ type Stage = 'queued' | 'preflight' | 'researching' | 'cancelled' | 'writing-scr
 interface PipelineEvent { at: string; stage: Stage; detail: string; pct?: number; errorKind?: string; retryable?: boolean }
 interface ResearchSummary { kind: string; angle: string; facts: number; degraded: boolean; provider: string; searches: number; reads: number; conflicts: number; sources: Array<{ id: number; title: string; url: string; publisher?: string; date?: string }> }
 interface JobStatus { stage: Stage; detail?: string; pct?: number; model?: string; queuePosition?: number; title?: string; seconds?: number; videoUrl?: string; posterUrl?: string; error?: string; errorKind?: string; retryable?: boolean; research?: ResearchSummary; metadataUrl?: string; narrationAttempt?: number; events?: PipelineEvent[]; updatedAt?: string }
-interface Job { archived?: boolean; jobId: string; topic: string; minutes: number; format: Format; theme: string; level?: Level; voiceName?: string; createdAt: string; state?: string; retriedAs?: string; retryOf?: string; status: JobStatus }
+interface Job { archived?: boolean; jobId: string; topic: string; minutes: number; format: Format; theme: string; level?: Level; voiceName?: string; createdAt: string; state?: string; retriedAs?: string; retryOf?: string; story?: unknown; status: JobStatus }
 interface Voice { id: string; name: string; description?: string }
-interface Page { items: Job[]; page: number; pages: number; total: number; pageSize: number; queue?: { running: number; queued: number; max: number }; quota?: { used: number; limit: number; remaining: number } }
+interface Page { items: Job[]; page: number; pages: number; total: number; pageSize: number; queue?: { running: number; queued: number; max: number }; quota?: { used: number; limit: number | null; remaining: number | null; plan?: 'unlimited' | 'daily' | 'free' } }
 
 // ─── Workflow definition (7 steps, each covering one or more pipeline stages) ───
 
@@ -43,10 +46,10 @@ const STEPS: StepDef[] = [
   { id: 'ingest', title: 'Queue & Ingest', service: 'Blocks API · SQS · slot admission · preflight', icon: Webhook, stages: ['queued', 'preflight'], idle: 'Job queued in SQS, admitted when a slot frees',
     badge: (_evs, st) => (st === 'running' ? (live?.job?.status?.queuePosition ? `Queue #${live.job.status.queuePosition}` : 'Admitting') : 'SQS · 202') },
   { id: 'research', title: 'Research Agent', service: 'Claude tool use · Tavily search · fact sheet', icon: Search, stages: ['researching'], idle: 'Searches the web and builds a sourced fact sheet',
-    badge: (evs, st) => { const r = live?.job?.status?.research; if (st === 'idle') return 'Live sources'; if (r) return r.degraded ? 'No sources' : `${r.facts} facts · ${r.sources.length} src`; const n = countMatch(evs, /^(Searching|Reading)/); return n ? `${n} lookups` : 'Searching'; } },
+    badge: (evs, st) => { const r = live?.job?.status?.research; if (live?.job?.story) return st === 'idle' ? 'Your pictures' : r ? `${r.reads} pictures` : 'Looking'; if (st === 'idle') return 'Live sources'; if (r) return r.degraded ? 'No sources' : `${r.facts} facts · ${r.sources.length} src`; const n = countMatch(evs, /^(Searching|Reading)/); return n ? `${n} lookups` : 'Searching'; } },
   { id: 'script', title: 'Claude Script', service: 'Amazon Bedrock · validator', icon: Sparkles, stages: ['writing-script', 'validating', 'awaiting-approval'], idle: 'Teaching plan, narration with cues, storyboard',
     badge: (evs, st) => { const n = countMatch(evs, /^Pass \d/); return st === 'idle' ? 'Flagship AI' : n ? `${n} pass${n > 1 ? 'es' : ''}` : 'Drafting'; } },
-  { id: 'voice', title: 'Voiceover', service: 'ElevenLabs · stitched takes', icon: AudioLines, stages: ['awaiting-narration', 'voicing', 'timing'], idle: 'Scene-by-scene narration with word timings',
+  { id: 'voice', title: 'Voiceover', service: 'Your recording · stitched takes', icon: AudioLines, stages: ['awaiting-narration', 'voicing', 'timing'], idle: 'Scene-by-scene narration with word timings',
     badge: (evs, st) => { const m = [...evs].reverse().find((e) => /scene (\d+)\/(\d+)/.test(e.detail))?.detail.match(/scene (\d+)\/(\d+)/); if (live?.stage === 'awaiting-narration') return 'Your turn'; return st === 'idle' ? 'Narration' : m ? `${m[1]}/${m[2]} scenes` : 'Recording'; } },
   { id: 'qa', title: 'Visual QA', service: 'Lambda stills · Claude vision', icon: ScanEye, stages: ['visual-qa'], idle: 'A director reviews every scene',
     badge: (evs, st) => { const last = evs[evs.length - 1]?.detail ?? ''; return st === 'idle' ? 'Review gate' : /approved/i.test(last) ? 'Approved' : /requested changes to (\d+)/i.test(last) ? `${last.match(/requested changes to (\d+)/i)![1]} fixes` : 'Reviewing'; } },
@@ -67,7 +70,7 @@ const STAGE_LABEL: Record<string, string> = {
 
 /** 9:16 "60s" aims at 55 s of narration so the ±10% length check keeps the short at or under a minute. */
 const SHORT_MIN = 0.92;
-const composer = { mode: 'single' as 'single' | 'batch', topic: '', topics: '', brief: '', showBrief: false, minutes: 2, format: '16:9' as Format, theme: 'auto', captions: 'auto' as CaptionChoice, level: (isLevel(localStorage.getItem('composer-level')) ? localStorage.getItem('composer-level') : 'beginner') as Level, voiceId: '' };
+const composer = { mode: 'single' as 'single' | 'batch' | 'story', topic: '', topics: '', brief: '', showBrief: false, minutes: 2, format: '16:9' as Format, theme: 'auto', captions: 'auto' as CaptionChoice, level: (isLevel(localStorage.getItem('composer-level')) ? localStorage.getItem('composer-level') : 'beginner') as Level, voiceId: '' };
 /** Batch lines as the server will see them: "topic | notes", bullets stripped, blanks and duplicates dropped. */
 const batchLines = () => {
   const seen = new Set<string>();
@@ -121,7 +124,49 @@ function mergeEvents(a: PipelineEvent[], b: PipelineEvent[]) {
 
 // ─── Routing ───────────────────────────────────────────────────────────────────
 
+let mountedNodeStudio: { jobId: string; unmount: () => void; host: HTMLElement } | null = null;
+
+function unmountNodeStudio() {
+  if (!mountedNodeStudio) return;
+  try { mountedNodeStudio.unmount(); } catch {}
+  mountedNodeStudio.host.remove();
+  mountedNodeStudio = null;
+}
+
+async function openNodeStudioView(jobId: string) {
+  if (mountedNodeStudio?.jobId === jobId) return;
+  unmountNodeStudio();
+  const host = document.createElement('div');
+  host.id = 'node-studio-root';
+  document.body.appendChild(host);
+  const { mountNodeStudio } = await import('./node-studio/mount');
+  // Guard against rapid navigation while chunk was loading
+  const cur = currentRoute();
+  if (cur.view !== 'node-studio' || cur.jobId !== jobId) {
+    host.remove();
+    return;
+  }
+  const handle = mountNodeStudio(host, {
+    jobId,
+    onClose: () => {
+      unmountNodeStudio();
+      navigate(`${location.pathname}?job=${encodeURIComponent(jobId)}`);
+    },
+    onOpenRecorder: (id) => {
+      unmountNodeStudio();
+      navigate(`${location.pathname}?job=${encodeURIComponent(id)}`);
+    },
+  });
+  mountedNodeStudio = { jobId, unmount: handle.unmount, host };
+}
+
+function goNodeStudio(jobId: string) {
+  navigate(`${location.pathname}#node-studio/${encodeURIComponent(jobId)}`);
+}
+
 function currentRoute() {
+  const hashMatch = location.hash.match(/^#node-studio\/(.+)$/);
+  if (hashMatch) return { view: 'node-studio' as const, jobId: decodeURIComponent(hashMatch[1]) };
   const params = new URLSearchParams(location.search);
   const job = params.get('job');
   if (job) return { view: 'job' as const, jobId: job };
@@ -148,6 +193,7 @@ function navigate(url: string) {
   onRoute();
 }
 window.addEventListener('popstate', () => onRoute());
+window.addEventListener('hashchange', () => onRoute());
 
 let lastView = '';
 function onRoute() {
@@ -155,11 +201,24 @@ function onRoute() {
   const params = new URLSearchParams(location.search);
   const samePage = r.view === 'calendar' && lastView === 'calendar'; // opening a post drawer must not jump the page
   stopLive();
-  if (r.view === 'calendar') syncCalendarRoute(params);
-  else { leaveCalendar(); if (r.view === 'job') openJob(r.jobId); else loadLibrary(); }
+  if (r.view === 'node-studio') {
+    leaveCalendar();
+    openNodeStudioView(r.jobId);
+  } else {
+    unmountNodeStudio();
+    if (r.view === 'calendar') syncCalendarRoute(params);
+    else { leaveCalendar(); if (r.view === 'job') openJob(r.jobId); else loadLibrary(); }
+  }
   lastView = r.view;
   draw();
   if (!samePage) window.scrollTo({ top: 0 });
+}
+
+/** Unlimited, "3/30 left today", or "2 of 5 free videos left". */
+function quotaLabel(q: NonNullable<Page['quota']>) {
+  if (q.remaining == null) return html`<span>Unlimited</span>`;
+  const text = q.plan === 'free' ? `${q.remaining} of ${q.limit} free videos left` : `${q.remaining}/${q.limit} left today`;
+  return html`<span class=${q.remaining ? '' : 'text-rose-400'}>${text}</span>`;
 }
 
 // ─── Data ──────────────────────────────────────────────────────────────────────
@@ -169,6 +228,8 @@ async function loadVoices() {
     voices = (await explainer.voices()) as Voice[];
     if (!composer.voiceId && voices[0]) composer.voiceId = voices[0].id;
   } catch { voices = []; }
+  // No AI narrators offered (switched off on the server): every video is recorded by its creator.
+  if (!voices.length) composer.voiceId = 'self';
   draw();
 }
 
@@ -190,7 +251,7 @@ async function loadLibrary(silent = false) {
 
 async function submit(e: Event) {
   e.preventDefault();
-  if (submitting || (composer.mode === 'single' ? composer.topic.trim().length < 3 : batchTopics().length === 0)) return;
+  if (submitting || (composer.mode === 'story' ? !storyReady() : composer.mode === 'single' ? composer.topic.trim().length < 3 || (proof.on && !!proofBlocker()) : batchTopics().length === 0)) return;
   if (composer.mode === 'batch' && batchTopics().length > 10) { formError = `A batch holds up to 10 topics — you have ${batchTopics().length}.`; draw(); return; }
   submitting = true; formError = ''; formNotice = ''; draw();
   // one id per click: a network retry or double submit returns the same job(s) instead of creating more
@@ -198,7 +259,10 @@ async function submit(e: Event) {
   try {
     const self = composer.voiceId === 'self';
     const shared = { brief: composer.brief.trim() || undefined, minutes: composer.minutes, format: composer.format, theme: composer.theme as any, captions: composer.captions, level: composer.level, voiceId: self ? undefined : composer.voiceId || undefined, narration: self ? 'self' as const : undefined, requestId };
-    if (composer.mode === 'batch') {
+    if (composer.mode === 'story') {
+      const { jobId } = await submitStory({ format: composer.format, theme: composer.theme, captions: composer.captions, voiceId: shared.voiceId, narration: shared.narration, requestId });
+      navigate(`?job=${encodeURIComponent(jobId)}`);
+    } else if (composer.mode === 'batch') {
       const r: any = await explainer.startBatch({ topics: batchTopics(), ...shared });
       const notes = [`Queued ${r.jobIds.length - (r.reused ?? 0)} video${r.jobIds.length === 1 ? '' : 's'}`];
       if (r.reused) notes.push(`${r.reused} already in progress (reused)`);
@@ -208,8 +272,9 @@ async function submit(e: Event) {
       library.page = 1; library.filter = 'all';
       await loadLibrary();
     } else {
-      const { jobId } = await explainer.start({ topic: composer.topic.trim(), ...shared });
+      const { jobId } = await explainer.start({ topic: composer.topic.trim(), ...shared, ...(proof.on ? { style: 'proof' as const, sources: proofSources() } : {}) });
       composer.topic = ''; composer.brief = '';
+      if (proof.on) resetProof();
       navigate(`?job=${encodeURIComponent(jobId)}`);
     }
   } catch (err: any) {
@@ -332,7 +397,7 @@ function draw() {
 }
 
 function navLink(label: string, url: string, active: boolean, badge = 0) {
-  return html`<a href=${url} aria-current=${active ? 'page' : 'false'} class="relative px-3 py-1.5 rounded-lg text-sm transition ${active ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-white'}"
+  return html`<a href=${url} data-tour=${label === 'Calendar' ? 'calendar' : ''} aria-current=${active ? 'page' : 'false'} class="relative px-3 py-1.5 rounded-lg text-sm transition ${active ? 'bg-zinc-800 text-white' : 'text-zinc-400 hover:text-white'}"
     @click=${(e: MouseEvent) => { if (e.metaKey || e.ctrlKey) return; e.preventDefault(); navigate(url); }}>${label}${badge ? html`<span class="ml-1.5 inline-flex items-center justify-center min-w-[1.1rem] h-[1.1rem] px-1 rounded-full bg-amber-400 text-black text-[10px] font-semibold tabular-nums">${badge}</span>` : nothing}</a>`;
 }
 
@@ -354,8 +419,9 @@ function header() {
         <div class="hidden lg:flex items-center space-x-4 text-xs font-mono text-zinc-400">
           <div class="flex items-center space-x-1.5"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span><span class="text-zinc-300">Lambda durable functions</span></div>
           <div class="h-3 w-px bg-zinc-800"></div><span>Remotion Lambda</span>
-          <div class="h-3 w-px bg-zinc-800"></div><span class="text-zinc-500">us-east-1</span>
+          <div class="h-3 w-px bg-zinc-800"></div><span class="text-zinc-500">us-east-2</span>
         </div>
+        <button data-tour="tour" class="ml-auto sm:ml-4 py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" title="Show the tour of the studio again" @click=${tour}>Tour</button>
         <button class="ml-4 py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" @click=${signOut}>Sign out</button>
       </div>
     </header>
@@ -366,7 +432,7 @@ function header() {
 function tabBar() {
   const view = currentRoute().view;
   const tab = (label: string, svg: string, url: string, active: boolean, badge = 0) => html`
-    <a href=${url} aria-current=${active ? 'page' : 'false'} class="relative flex-1 flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium ${active ? 'text-white' : 'text-zinc-500'}"
+    <a href=${url} data-tour=${label === 'Calendar' ? 'calendar' : ''} aria-current=${active ? 'page' : 'false'} class="relative flex-1 flex flex-col items-center gap-1 py-2.5 text-[11px] font-medium ${active ? 'text-white' : 'text-zinc-500'}"
       @click=${(e: MouseEvent) => { e.preventDefault(); navigate(url); }}>
       ${icon(svg, 'w-5 h-5')}${label}
       ${badge ? html`<span class="absolute top-1.5 left-1/2 ml-2 min-w-[1.1rem] h-[1.1rem] px-1 rounded-full bg-amber-400 text-black text-[10px] font-semibold inline-flex items-center justify-center tabular-nums">${badge}</span>` : nothing}
@@ -394,7 +460,7 @@ function libraryView() {
     <section class="space-y-6 sm:space-y-10">
       <div class="hidden sm:block space-y-2">
         <h1 class="text-3xl sm:text-4xl font-semibold tracking-tight text-white">Whiteboard explainers, rendered in the cloud.</h1>
-        <p class="text-sm text-zinc-400 max-w-[65ch]">Claude writes and storyboards, ElevenLabs narrates, a validator and a vision QA pass harden every scene, and Remotion Lambda renders — orchestrated by a Lambda durable function.</p>
+        <p class="text-sm text-zinc-400 max-w-[65ch]">Claude writes and storyboards, you narrate, a validator and a vision QA pass harden every scene, and Remotion Lambda renders — orchestrated by a Lambda durable function.</p>
       </div>
       ${composerCard()}
       ${libraryGrid()}
@@ -470,10 +536,10 @@ function composerCard() {
     <form class="rounded-2xl bg-zinc-900/40 border border-zinc-800 p-4 sm:p-6 space-y-5" @submit=${submit}>
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex flex-wrap items-center gap-3 w-full sm:w-auto">
-          <h2 class="text-sm font-semibold text-white tracking-tight">New ${composer.mode === 'batch' ? 'batch' : 'video'}</h2>
-          ${seg<'single' | 'batch'>([{ value: 'single', label: 'Single' }, { value: 'batch', label: 'Batch (up to 10)' }], composer.mode, (v) => (composer.mode = v))}
+          <h2 class="text-sm font-semibold text-white tracking-tight">New ${composer.mode === 'batch' ? 'batch' : composer.mode === 'story' ? 'story' : 'video'}</h2>
+          ${seg<'single' | 'batch' | 'story'>([{ value: 'single', label: 'Single' }, { value: 'batch', label: 'Batch (up to 10)' }, { value: 'story', label: 'Story', hint: 'A short true story from your own photos and clips: a visit, a match, a day' }], composer.mode, (v) => { composer.mode = v; if (v === 'story' && composer.format === '16:9' && composer.minutes === 2) composer.format = '9:16'; })}
         </div>
-        <span class="text-[11px] font-mono text-zinc-500"><span class="hidden sm:inline">${composer.mode === 'batch' ? 'queued via SQS · runs 5 at a time' : 'researched → scripted → voiced → rendered · ≈ 4–6 min'}${library.data?.quota ? ' · ' : ''}</span>${library.data?.quota ? html`<span class=${library.data.quota.remaining ? '' : 'text-rose-400'}>${library.data.quota.remaining}/${library.data.quota.limit} left today</span>` : nothing}</span>
+        <span class="text-[11px] font-mono text-zinc-500"><span class="hidden sm:inline">${composer.mode === 'batch' ? 'queued via SQS · runs 5 at a time' : composer.mode === 'story' ? 'your photos → scripted → voiced → rendered · ≈ 4–6 min' : 'researched → scripted → voiced → rendered · ≈ 4–6 min'}${library.data?.quota ? ' · ' : ''}</span>${library.data?.quota ? quotaLabel(library.data.quota) : nothing}</span>
       </div>
       ${composer.mode === 'batch'
         ? html`<textarea rows="5" class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 resize-none font-mono"
@@ -481,20 +547,29 @@ function composerCard() {
             .value=${composer.topics} @input=${(e: Event) => { composer.topics = (e.target as HTMLTextAreaElement).value; draw(); }}></textarea>
           <div class="text-[11px] font-mono ${batchTopics().length > 10 ? 'text-rose-400' : 'text-zinc-500'}">${batchTopics().length} topic${batchTopics().length === 1 ? '' : 's'}${batchLines().dups ? ` · ${batchLines().dups} duplicate${batchLines().dups > 1 ? 's' : ''} ignored` : ''}${batchTopics().length > 10 ? ' · max 10 per batch' : ''} · each one is researched first · same format, length, theme and voice</div>`
         : nothing}
-      ${composer.mode === 'batch' ? nothing : html`<input
+      ${composer.mode === 'story' ? storyFields() : nothing}
+      ${composer.mode !== 'single' ? nothing : html`<input data-tour="topic"
         class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-base text-white placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500"
         placeholder="A topic, a headline or a link"
         .value=${composer.topic}
         @input=${(e: Event) => { composer.topic = (e.target as HTMLInputElement).value; draw(); }}
         maxlength="500"
       />`}
+      ${composer.mode !== 'single' ? nothing : html`<div class="space-y-1.5">
+        <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Style</div>
+        ${seg<'standard' | 'proof'>([
+          { value: 'standard', label: 'Explainer', hint: 'Animated boards drawn while you narrate' },
+          { value: 'proof', label: 'Proof · on camera + sources', hint: 'You talk to camera between screenshots of the real sources, the quoted lines highlighted' },
+        ], proof.on ? 'proof' : 'standard', (v) => { proof.on = v === 'proof'; if (proof.on) composer.voiceId = 'self'; })}
+      </div>
+      ${proof.on ? proofFields() : nothing}`}
       ${composer.mode === 'single' && /https?:\/\//i.test(composer.topic) ? html`<div class="-mt-3 text-[11px] font-mono text-zinc-500">The research agent will read that link first.</div>` : nothing}
-      ${composer.showBrief
-        ? html`<textarea rows="3" class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 resize-none"
+      ${composer.mode === 'story' ? nothing : composer.showBrief
+        ? html`<textarea data-tour="brief" rows="3" class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 resize-none"
             placeholder="Optional notes: audience, running example, must-cover points, facts you already know (they are still verified)…" .value=${composer.brief} maxlength="2000"
             @input=${(e: Event) => (composer.brief = (e.target as HTMLTextAreaElement).value)}></textarea>`
-        : html`<button type="button" class="py-1 text-left text-xs font-mono text-zinc-500 hover:text-zinc-200" @click=${() => { composer.showBrief = true; draw(); }}>+ add direction (audience, example, must-cover points)</button>`}
-      <div class="flex flex-wrap items-end gap-4 sm:gap-6">
+        : html`<button data-tour="brief" type="button" class="py-1 text-left text-xs font-mono text-zinc-500 hover:text-zinc-200" @click=${() => { composer.showBrief = true; draw(); }}>+ add direction (audience, example, must-cover points)</button>`}
+      <div class="flex flex-wrap items-end gap-4 sm:gap-6" data-tour="shape">
         <div class="w-full sm:w-auto space-y-1.5">
           <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Format</div>
           ${seg<Format>([{ value: '16:9', label: '▭ 16:9 · YouTube' }, { value: '9:16', label: '▯ 9:16 · TikTok / Shorts' }], composer.format, (v) => {
@@ -503,23 +578,24 @@ function composerCard() {
             if (v === '16:9' && composer.minutes < 2) composer.minutes = 2;
           })}
         </div>
-        <div class="w-full sm:w-auto space-y-1.5">
+        ${composer.mode === 'story' ? nothing : html`<div class="w-full sm:w-auto space-y-1.5">
           <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Length</div>
           ${seg<number>(composer.format === '9:16' ? [{ value: 0.5, label: '30s' }, { value: SHORT_MIN, label: '60s' }, { value: 1.5, label: '90s' }, { value: 2, label: '2m' }, { value: 3, label: '3m' }] : [1, 2, 3, 5].map((m) => ({ value: m, label: `${m} min` })), composer.minutes, (v) => (composer.minutes = v))}
         </div>
         <div class="w-full sm:w-auto space-y-1.5">
           <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Level</div>
           ${seg<Level>(LEVELS.map((l) => ({ value: l, label: LEVEL_META[l].name, hint: LEVEL_META[l].who })), composer.level, (v) => { composer.level = v; localStorage.setItem('composer-level', v); })}
-        </div>
-        <div class="w-full sm:w-auto space-y-1.5">
+        </div>`}
+        <div class="w-full sm:w-auto space-y-1.5" data-tour="voice">
           <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Voice</div>
           <select class="w-full sm:w-auto bg-black border border-zinc-800 rounded-xl px-3 py-2.5 sm:py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500" title=${voice?.description ?? ''}
             @change=${(e: Event) => { composer.voiceId = (e.target as HTMLSelectElement).value; draw(); }}>
             <option value="self" ?selected=${composer.voiceId === 'self'}>My own voice (I'll record it)</option>
-            ${voices.length ? voices.map((v) => html`<option value=${v.id} ?selected=${v.id === composer.voiceId}>${v.name}</option>`) : html`<option value="">Default narrator</option>`}
+            ${voices.map((v) => html`<option value=${v.id} ?selected=${v.id === composer.voiceId}>${v.name}</option>`)}
           </select>
         </div>
       </div>
+      <div class="space-y-5" data-tour="look">
       <div class="space-y-1.5">
         <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Theme · <span class="normal-case tracking-normal text-zinc-300">${composer.theme === 'auto' ? 'Auto' : THEME_META[composer.theme as keyof typeof THEME_META].name}</span></div>
         ${themePicker()}
@@ -528,10 +604,15 @@ function composerCard() {
         <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Captions · <span class="normal-case tracking-normal text-zinc-300">${composer.captions === 'auto' ? 'Auto' : CAPTION_META[composer.captions].name}</span>${composer.theme === 'auto' ? nothing : html` <span class="normal-case tracking-normal text-zinc-600">· rated for ${THEME_META[composer.theme as keyof typeof THEME_META].name}, ${composer.format === '9:16' ? 'Shorts' : 'landscape'}</span>`}</div>
         ${captionPicker()}
       </div>
-      <div class="flex justify-end">
-        <button class="w-full sm:w-auto rounded-xl bg-white text-black text-sm font-semibold px-6 py-3 sm:py-2.5 hover:bg-zinc-200 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed"
-          ?disabled=${submitting || library.data?.quota?.remaining === 0 || (composer.mode === 'single' ? composer.topic.trim().length < 3 : batchTopics().length === 0 || batchTopics().length > 10)}>${submitting ? 'Queueing…' : composer.mode === 'batch' ? `Queue ${batchTopics().length || ''} video${batchTopics().length === 1 ? '' : 's'} →` : 'Generate video →'}</button>
       </div>
+      <div class="flex justify-end" data-tour="generate">
+        <button class="w-full sm:w-auto rounded-xl bg-white text-black text-sm font-semibold px-6 py-3 sm:py-2.5 hover:bg-zinc-200 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed"
+          title=${composer.mode === 'story' ? storyBlocker() : ''}
+          ?disabled=${submitting || library.data?.quota?.remaining === 0 || (composer.mode === 'story' ? !storyReady() : composer.mode === 'single' ? composer.topic.trim().length < 3 || (proof.on && !!proofBlocker()) : batchTopics().length === 0 || batchTopics().length > 10)}>${submitting ? 'Queueing…' : composer.mode === 'batch' ? `Queue ${batchTopics().length || ''} video${batchTopics().length === 1 ? '' : 's'} →` : composer.mode === 'story' ? 'Generate story →' : 'Generate video →'}</button>
+      </div>
+      ${composer.mode === 'story' && storyBlocker() ? html`<p class="text-xs text-zinc-500 text-right">${storyBlocker()}</p>` : nothing}
+      ${composer.mode === 'single' && proof.on && proofBlocker() ? html`<p class="text-xs text-zinc-500 text-right">${proofBlocker()}</p>` : nothing}
+      ${cropModal()}
       ${composer.voiceId === 'self' ? html`<p class="text-xs text-zinc-400">The script is researched and written first, then the video waits for you to record it. Other videos keep running in the meantime.</p>` : nothing}
       ${formError ? html`<p class="text-xs font-mono text-rose-400">${formError}</p>` : nothing}
       ${formNotice ? html`<p class="text-xs font-mono text-emerald-400">${formNotice}</p>` : nothing}
@@ -543,7 +624,7 @@ function libraryGrid() {
   const d = library.data;
   const vertical = library.filter === '9:16';
   return html`
-    <section class="space-y-4">
+    <section class="space-y-4" data-tour="library">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div class="flex items-center gap-3">
           <h2 class="text-sm font-semibold text-white tracking-tight">Library</h2>
@@ -582,7 +663,9 @@ function card(j: Job) {
   const vertical = j.format === '9:16';
   const progress = Math.round((Math.min(stepOf(s.stage), STEPS.length) / STEPS.length) * 100);
   return html`
-    <button class="group text-left rounded-2xl bg-zinc-900/40 border border-zinc-800 hover:border-zinc-700 overflow-hidden transition animate-rise" @click=${() => navigate(`?job=${encodeURIComponent(j.jobId)}`)}>
+    <div role="button" tabindex="0" class="group text-left rounded-2xl bg-zinc-900/40 border border-zinc-800 hover:border-zinc-700 overflow-hidden transition animate-rise cursor-pointer flex flex-col"
+      @click=${() => navigate(`?job=${encodeURIComponent(j.jobId)}`)}
+      @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); navigate(`?job=${encodeURIComponent(j.jobId)}`); } }}>
       <div class="relative ${vertical ? 'aspect-[9/16]' : 'aspect-video'} bg-zinc-950 overflow-hidden">
         ${s.posterUrl
           ? html`<img src=${s.posterUrl} class="w-full h-full object-cover transition duration-500 group-hover:scale-[1.03]" loading="lazy" alt="" />`
@@ -595,11 +678,17 @@ function card(j: Job) {
         <div class="${s.stage === 'done' ? 'hidden sm:block' : ''} absolute top-2 right-2 sm:top-2.5 sm:right-2.5">${stageBadge(s)}</div>
         ${s.seconds ? html`<div class="absolute bottom-2.5 right-2.5 text-[10px] font-mono px-1.5 py-0.5 rounded bg-black/80 text-zinc-200">${fmtDur(s.seconds)}</div>` : nothing}
       </div>
-      <div class="p-2.5 sm:p-4 space-y-1">
-        <div class="text-sm font-medium text-white line-clamp-2 group-hover:text-zinc-200">${s.title ?? j.topic}</div>
-        <div class="text-[11px] font-mono text-zinc-500 truncate">${ago(j.createdAt)}${j.voiceName ? ` · ${j.voiceName}` : ''}${j.level ? ` · ${LEVEL_META[j.level].name}` : ''}</div>
+      <div class="p-2.5 sm:p-4 space-y-2 flex-1 flex flex-col justify-between">
+        <div class="space-y-1">
+          <div class="text-sm font-medium text-white line-clamp-2 group-hover:text-zinc-200">${s.title ?? j.topic}</div>
+          <div class="text-[11px] font-mono text-zinc-500 truncate">${ago(j.createdAt)}${j.story ? ' · Story' : ''}${j.voiceName ? ` · ${j.voiceName}` : ''}${j.level ? ` · ${LEVEL_META[j.level].name}` : ''}</div>
+        </div>
+        <button type="button" class="self-start inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-black/80 border border-zinc-800 hover:border-sky-500/60 hover:text-sky-300 text-[11px] font-mono text-zinc-300 transition"
+          @click=${(e: MouseEvent) => { e.stopPropagation(); goNodeStudio(j.jobId); }}>
+          ${icon(Sparkles, 'w-3.5 h-3.5')} Open in Node Studio
+        </button>
       </div>
-    </button>
+    </div>
   `;
 }
 
@@ -696,6 +785,9 @@ function jobHeader(j: Job, s: JobStatus, stage: Stage) {
         ${isActive(stage) ? html`<button class="rounded-2xl bg-black border border-zinc-800 hover:border-rose-500/60 hover:text-rose-300 px-4 py-3 text-sm text-zinc-300 inline-flex items-center gap-2 transition disabled:opacity-50" ?disabled=${!!actionBusy}
             @click=${() => cancelJob(j.jobId)}>${icon(Ban, 'w-4 h-4')} ${actionBusy === 'cancel' ? 'Cancelling…' : 'Cancel'}</button>` : nothing}
         ${done ? html`<button class="rounded-2xl bg-white text-black hover:bg-zinc-200 px-4 py-3 text-sm font-semibold inline-flex items-center gap-2 transition" @click=${() => navigate(`${location.pathname}?view=calendar&schedule=${encodeURIComponent(j.jobId)}`)}>${icon(CalendarPlus, 'w-4 h-4')} Schedule</button>` : nothing}
+        <button class="rounded-2xl bg-sky-500/15 border border-sky-500/40 hover:bg-sky-500/25 hover:border-sky-400 px-4 py-3 text-sm font-medium text-sky-200 inline-flex items-center gap-2 transition" @click=${() => goNodeStudio(j.jobId)}>
+          ${icon(Sparkles, 'w-4 h-4')} Open in Node Studio
+        </button>
         <button class="hidden sm:inline-flex rounded-2xl bg-black border border-zinc-800 hover:border-zinc-600 px-4 py-3 text-sm text-zinc-200 items-center gap-2 transition" @click=${() => navigate(location.pathname)}>
           ${icon(Plus, 'w-4 h-4')} New video
         </button>
@@ -909,11 +1001,24 @@ function telemetry() {
 
 // ─── Boot ──────────────────────────────────────────────────────────────────────
 
+/** The studio tour, from the library page with the single-video form (what it describes). */
+function tour() {
+  startTour(() => {
+    if (currentRoute().view !== 'library') navigate(location.pathname);
+    composer.mode = 'single';
+    draw();
+  });
+}
+
 requireSignIn(appEl).then(() => {
   initRecorder(draw);
+  initStory(draw);
+  initProof(draw);
   initCalendar({ draw, navigate, voices: () => voices });
   loadVoices();
   onRoute();
+  // First visit on this browser: show the tour once the page has drawn.
+  if (!tourSeen() && currentRoute().view === 'library') setTimeout(tour, 800);
   refreshAttention();
   setInterval(() => { if (currentRoute().view !== 'calendar' && document.visibilityState === 'visible') refreshAttention(); }, 60000);
 });

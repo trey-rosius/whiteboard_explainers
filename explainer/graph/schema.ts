@@ -141,6 +141,8 @@ export const StudioEdgeSchema = z.object({
   id: z.string().trim().min(1).max(80),
   from: NodeIdSchema,
   to: NodeIdSchema,
+  sourceHandle: z.string().max(40).optional(),
+  targetHandle: z.string().max(40).optional(),
   label: z.string().max(40).optional(),
 }).strict();
 export type StudioEdge = z.infer<typeof StudioEdgeSchema>;
