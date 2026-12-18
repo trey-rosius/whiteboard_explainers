@@ -68,8 +68,8 @@ export function brandKitToPlanBrandKit(
   if (kit.id === DEFAULT_BRAND_KIT_ID && !logoUrl) {
     return {
       id: kit.id,
-      logo: 'brand/educloud-full.png',
-      mark: 'brand/educloud-mark.png',
+      logo: 'brand/logo.svg',
+      mark: 'brand/mark.svg',
       url: kit.ctaUrl || 'educloud.academy',
       line: kit.ctaSubtext || 'Hands-on labs & weekly system design breakdowns',
       ctaHeadline: kit.ctaHeadline,

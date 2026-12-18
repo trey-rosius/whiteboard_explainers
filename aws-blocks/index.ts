@@ -32,7 +32,7 @@ import { defaultGraphForJob, LANGUAGES, MARKETING_PRESETS, StudioGraphSchema, ty
 import { computeNodeCacheKey, getSubgraphFromNode, topologicalLayers } from '../explainer/graph/dag';
 import { nodeArtifactPrefix, S3GraphArtifactStore } from '../explainer/graph/store';
 import { executeGraph, type ExecuteGraphMode } from '../explainer/graph/executor';
-import { buildMarketingScriptPrompt } from '../explainer/graph/adapters';
+import { buildMarketingScriptPrompt, fetchSafeLandingPage } from '../explainer/graph/adapters';
 import { BrandKitSchema, brandLogoPrefix, DEFAULT_BRAND_KIT_ID, S3BrandKitStore } from '../explainer/graph/brand-kit';
 
 const cleanTheme = (v: unknown): ThemeChoice => (isThemeName(v) ? v : 'auto');
@@ -2420,26 +2420,63 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
     const landingPageUrl = input?.landingPageUrl?.trim() || undefined;
 
     const kit = (await brandKitStore().get(brandKitId)) ?? undefined;
-    const jobId = `ex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const now = new Date().toISOString();
+    const minutes = preset === 'tech-explainer' ? 1.5 : 0.75;
 
-    const job: ExplainerJob = {
-      jobId,
-      owner: me,
+    // Extract landing page copy (if provided) and synthesize the marketing script upfront via Bedrock
+    const extracted = landingPageUrl ? await fetchSafeLandingPage(landingPageUrl) : null;
+    const mergedBrief = input?.brief?.trim() || extracted?.text.slice(0, 400) || undefined;
+    const scriptPrompt = buildMarketingScriptPrompt({
+      preset,
+      language,
       topic,
-      brief: input?.brief?.trim() || undefined,
-      minutes: preset === 'tech-explainer' ? 1.5 : 0.75,
-      format,
-      theme: kit?.defaultTheme ?? 'auto',
-      captions: kit?.defaultCaptions ?? 'auto',
-      level: 'beginner',
-      voiceId: kit?.defaultVoiceId,
-      batchId: 'marketing-campaign',
-      state: 'queued',
-      createdAt: now,
-      createdDay: now.slice(0, 10),
-    };
-    await explainerJobsTable.put(job);
+      brief: mergedBrief,
+      pageText: extracted?.text,
+      minutes,
+    });
+    const generatedScript =
+      (await invokeSonnetText(scriptPrompt, 1000)) ||
+      (language === 'fr'
+        ? `${topic}. ${mergedBrief || 'Découvrez comment accélérer vos résultats dès aujourd’hui.'}`
+        : `${topic}. ${mergedBrief || 'See how this solves your biggest bottleneck today.'}`);
+
+    let job: ExplainerJob;
+    if (input?.autoRender) {
+      // Launch the real Phase 1 durable pipeline (Claude Opus 4.6 multi-scene storyboard + ElevenLabs voice + QA + Remotion Lambda)
+      const [created] = await createJobs(me, [{
+        topic,
+        brief: mergedBrief,
+        script: generatedScript,
+        minutes,
+        format,
+        theme: kit?.defaultTheme ?? 'auto',
+        captions: kit?.defaultCaptions ?? 'auto',
+        level: 'beginner',
+        voiceId: kit?.defaultVoiceId,
+        batchId: 'marketing-campaign',
+      }], 'marketing-campaign');
+      job = created;
+    } else {
+      const jobId = `ex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const now = new Date().toISOString();
+      job = {
+        jobId,
+        owner: me,
+        topic,
+        brief: mergedBrief,
+        script: generatedScript,
+        minutes,
+        format,
+        theme: kit?.defaultTheme ?? 'auto',
+        captions: kit?.defaultCaptions ?? 'auto',
+        level: 'beginner',
+        voiceId: kit?.defaultVoiceId,
+        batchId: 'marketing-campaign',
+        state: 'queued',
+        createdAt: now,
+        createdDay: now.slice(0, 10),
+      };
+      await explainerJobsTable.put(job);
+    }
 
     const baseGraph = defaultGraphForJob(job);
     const marketingGraph = StudioGraphSchema.parse({
@@ -2449,7 +2486,12 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
           return { ...n, config: { ...n.config, ...(landingPageUrl ? { landingPageUrl } : {}) } };
         }
         if (n.kind === 'script') {
-          return { ...n, provider: 'bedrock', model: 'us.anthropic.claude-sonnet-4-6', config: { ...n.config, preset, language } };
+          return {
+            ...n,
+            provider: 'bedrock',
+            model: 'us.anthropic.claude-sonnet-4-6',
+            config: { ...n.config, preset, language, verbatimScript: generatedScript },
+          };
         }
         if (n.kind === 'storyboard') {
           return { ...n, config: { ...n.config, preset, language, format } };
@@ -2461,12 +2503,8 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
       }),
     });
 
-    await graphStore().writeGraph(jobId, marketingGraph);
+    await graphStore().writeGraph(job.jobId, marketingGraph);
 
-    if (input?.autoRender) {
-      await studioGraphRunner.submit({ jobId, mode: 'full', force: false });
-    }
-
-    return { ok: true as const, jobId, graph: marketingGraph };
+    return { ok: true as const, jobId: job.jobId, graph: marketingGraph };
   },
 }));
