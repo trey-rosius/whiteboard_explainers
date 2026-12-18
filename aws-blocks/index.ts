@@ -2425,6 +2425,42 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
     // Extract landing page copy (if provided) and synthesize the marketing script upfront via Bedrock
     const extracted = landingPageUrl ? await fetchSafeLandingPage(landingPageUrl) : null;
     const mergedBrief = input?.brief?.trim() || extracted?.text.slice(0, 400) || undefined;
+
+    // For live product URLs, extract 2–3 exact verbatim feature lines from the page so ExplainerCapture
+    // automatically screenshots the live site and zooms/highlights those features inside the ad!
+    let marketingSources: Array<{ url: string; label: string; quotes: string[] }> | undefined;
+    if (landingPageUrl && extracted?.text) {
+      const quotePrompt = [
+        `Extract 2 to 3 short, verbatim feature or proof phrases (4 to 14 words each) copied EXACTLY as they appear in the webpage text below.`,
+        `Pick concrete product features, headlines, or metrics that look great highlighted on a website screenshot.`,
+        `Return ONLY a JSON array of strings, e.g. ["exact phrase 1", "exact phrase 2"].`,
+        `Webpage text:\n${extracted.text.slice(0, 2600)}`,
+      ].join('\n\n');
+      const rawQuotes = await invokeSonnetText(quotePrompt, 260);
+      let quotes: string[] = [];
+      if (rawQuotes) {
+        const m = rawQuotes.match(/\[[\s\S]*\]/);
+        if (m) {
+          try {
+            const parsed = JSON.parse(m[0]);
+            if (Array.isArray(parsed)) {
+              quotes = parsed
+                .filter((q): q is string => typeof q === 'string' && q.trim().length >= 8 && q.trim().length <= 120)
+                .map((q) => q.trim())
+                .slice(0, 3);
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+      }
+      if (quotes.length > 0) {
+        let host = landingPageUrl;
+        try { host = new URL(landingPageUrl).hostname.replace(/^www\./, ''); } catch {}
+        marketingSources = [{ url: landingPageUrl, label: (extracted.title || host).slice(0, 60), quotes }];
+      }
+    }
+
     const scriptPrompt = buildMarketingScriptPrompt({
       preset,
       language,
@@ -2441,7 +2477,7 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
 
     let job: ExplainerJob;
     if (input?.autoRender) {
-      // Launch the real Phase 1 durable pipeline (Claude Opus 4.6 multi-scene storyboard + ElevenLabs voice + QA + Remotion Lambda)
+      // Launch the real Phase 1 durable pipeline (ExplainerCapture site screenshots + Claude Opus 4.6 storyboard + ElevenLabs voice + QA + Remotion Lambda)
       const [created] = await createJobs(me, [{
         topic,
         brief: mergedBrief,
@@ -2452,6 +2488,7 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
         captions: kit?.defaultCaptions ?? 'auto',
         level: 'beginner',
         voiceId: kit?.defaultVoiceId,
+        sources: marketingSources,
         batchId: 'marketing-campaign',
       }], 'marketing-campaign');
       job = created;
@@ -2470,6 +2507,7 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
         captions: kit?.defaultCaptions ?? 'auto',
         level: 'beginner',
         voiceId: kit?.defaultVoiceId,
+        sources: marketingSources,
         batchId: 'marketing-campaign',
         state: 'queued',
         createdAt: now,
