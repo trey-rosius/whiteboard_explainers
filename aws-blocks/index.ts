@@ -1772,6 +1772,7 @@ export const studioGraphRunner = new AsyncJob(scope, 'studio-graph-runner', {
             framesPerLambda,
             privacy: 'private',
             outName: { bucketName: bucket, key: videoKey },
+            overwrite: true,
             maxRetries: 2,
           });
 
