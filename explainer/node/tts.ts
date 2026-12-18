@@ -34,7 +34,7 @@ export interface TtsContext {
   previousRequestIds?: string[];
 }
 
-export const DEFAULT_TTS_MODEL = 'eleven_v3';
+export const DEFAULT_TTS_MODEL = 'eleven_multilingual_v2';
 const isV3 = (voice: VoiceConfig) => (voice.model ?? DEFAULT_TTS_MODEL) === 'eleven_v3';
 
 /**
@@ -46,7 +46,7 @@ export function voiceSettings(voice: VoiceConfig) {
     const st = voice.stability ?? 0.5;
     return { stability: st < 0.25 ? 0 : st > 0.75 ? 1 : 0.5, similarity_boost: voice.similarity ?? 0.75, style: 0, use_speaker_boost: true, speed: voice.speed ?? 1 };
   }
-  return { stability: voice.stability ?? 0.35, similarity_boost: voice.similarity ?? 0.75, style: voice.style ?? 0.45, use_speaker_boost: true, speed: voice.speed ?? 1 };
+  return { stability: voice.stability ?? 0.65, similarity_boost: voice.similarity ?? 0.85, style: voice.style ?? 0.15, use_speaker_boost: true, speed: voice.speed ?? 1 };
 }
 
 export function ttsHash(spokenText: string, voice: VoiceConfig, context = ''): string {

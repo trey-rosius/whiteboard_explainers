@@ -490,7 +490,7 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
     voice: {
       ...(spec.voice ?? {}),
       provider: 'elevenlabs',
-      model: process.env.TTS_MODEL ?? 'eleven_v3',
+      model: process.env.TTS_MODEL ?? 'eleven_multilingual_v2',
       ...(input.voiceId ? { voiceId: input.voiceId } : {}),
       ...voiceProfile(),
     },
