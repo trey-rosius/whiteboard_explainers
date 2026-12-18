@@ -28,7 +28,9 @@ import { validate } from '../explainer/engine/validate';
 import { parseNarration } from '../explainer/engine/narration';
 import { GRADES } from '../explainer/engine/schema';
 import { defaultGraphForJob, StudioGraphSchema, type StudioGraph } from '../explainer/graph/schema';
-import { topologicalLayers } from '../explainer/graph/dag';
+import { getSubgraphFromNode, topologicalLayers } from '../explainer/graph/dag';
+import { S3GraphArtifactStore } from '../explainer/graph/store';
+import { executeGraph, type ExecuteGraphMode } from '../explainer/graph/executor';
 
 const cleanTheme = (v: unknown): ThemeChoice => (isThemeName(v) ? v : 'auto');
 const cleanCaptions = (v: unknown): CaptionChoice => (isCaptionStyle(v) ? v : 'auto');
@@ -194,9 +196,21 @@ export const PipelineEventSchema = z.object({
   retryable: z.boolean().optional(),
 });
 
+export const NodeStatusEventSchema = z.object({
+  type: z.literal('node-status'),
+  jobId: z.string(),
+  nodeId: z.string(),
+  status: z.enum(['idle', 'cached', 'running', 'awaiting-input', 'done', 'failed']),
+  cacheKey: z.string().optional(),
+  outputKey: z.string().optional(),
+  error: z.string().optional(),
+  at: z.string(),
+});
+
 export const explainerProgress = new Realtime(scope, 'explainer-progress', {
   namespaces: {
     job: Realtime.namespace(z.object({ jobId: z.string(), event: PipelineEventSchema })),
+    nodeStatus: Realtime.namespace(NodeStatusEventSchema),
   },
 });
 
@@ -1694,25 +1708,53 @@ export const calendar = new ApiNamespace(scope, 'calendar', (context) => locked(
   },
 }));
 
-// ─── Node-Based Studio Graph (S3-persisted DAG per job) ──────────────────────────────────
+// ─── Node-Based Studio Graph (S3-persisted DAG + async executor per job) ─────────────────
+function graphStore() {
+  return new S3GraphArtifactStore(s3Client, explainerResources().bucket);
+}
+
+/** Async SQS worker that executes a StudioGraph (`full`, `node`, or `from-node`) and streams live `node-status` events. */
+export const studioGraphRunner = new AsyncJob(scope, 'studio-graph-runner', {
+  batchSize: 1,
+  maxBatchingWindowSeconds: 0,
+  maxRetries: 2,
+  handler: async (payload: { jobId: string; mode: ExecuteGraphMode; targetNodeId?: string; force?: boolean }) => {
+    const job = await explainerJobsTable.get({ jobId: payload.jobId });
+    if (!job) return;
+    const store = graphStore();
+    let graph = await store.readGraph(job.jobId);
+    if (!graph) {
+      graph = defaultGraphForJob(job);
+      await store.writeGraph(job.jobId, graph);
+    }
+    await executeGraph(graph, {
+      mode: payload.mode,
+      targetNodeId: payload.targetNodeId,
+      force: payload.force,
+      store,
+      job,
+      onEvent: async (ev) => {
+        await explainerProgress.publish('nodeStatus', job.jobId, ev).catch(() => {});
+      },
+    });
+  },
+});
+
+async function loadOrCreateGraph(job: ExplainerJob): Promise<{ graph: StudioGraph; source: 's3' | 'generated' }> {
+  const store = graphStore();
+  const existing = await store.readGraph(job.jobId);
+  if (existing) return { graph: existing, source: 's3' };
+  const graph = defaultGraphForJob(job);
+  await store.writeGraph(job.jobId, graph);
+  return { graph, source: 'generated' };
+}
+
 export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => locked(context, {
   /** Load `explainer/<jobId>/graph.json` from S3, auto-generating a 7-node default DAG on first access. */
   async getGraph(input: { jobId: string }) {
     const job = await myJob(input?.jobId, await whoAmI(context));
     if (!job) throw userError('This video does not exist.', 404);
-    const { bucket } = explainerResources();
-    const key = `explainer/${job.jobId}/graph.json`;
-    try {
-      const res = await s3Client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-      const raw = JSON.parse(await res.Body!.transformToString());
-      const graph = StudioGraphSchema.parse(raw);
-      return { graph, source: 's3' as const };
-    } catch (e: any) {
-      if (e?.name !== 'NoSuchKey') throw e;
-      const graph = defaultGraphForJob(job);
-      await writeBucketJson(key, graph);
-      return { graph, source: 'generated' as const };
-    }
+    return loadOrCreateGraph(job);
   },
 
   /** Validate (Zod schema + DAG cycle check) and persist `explainer/<jobId>/graph.json` to S3. */
@@ -1733,7 +1775,73 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
       throw userError(String(e?.message ?? 'Invalid studio graph topology.'), 400);
     }
     const graph: StudioGraph = { ...parsed.data, updatedAt: new Date().toISOString() };
-    await writeBucketJson(`explainer/${job.jobId}/graph.json`, graph);
+    await graphStore().writeGraph(job.jobId, graph);
     return { ok: true as const, graph };
+  },
+
+  /** Queue a full DAG run for this job (reusing cached nodes unless `force: true`). */
+  async runGraph(input: { jobId: string; force?: boolean }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    const { graph } = await loadOrCreateGraph(job);
+    await studioGraphRunner.submit({ jobId: job.jobId, mode: 'full', force: !!input?.force });
+    return { ok: true as const, jobId: job.jobId, mode: 'full' as const, nodeIds: graph.nodes.map((n) => n.id) };
+  },
+
+  /** Queue execution of a single node using cached upstream outputs. */
+  async runNode(input: { jobId: string; nodeId: string; force?: boolean }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    const { graph } = await loadOrCreateGraph(job);
+    const nodeId = String(input?.nodeId ?? '');
+    if (!graph.nodes.some((n) => n.id === nodeId)) throw userError(`Unknown node "${nodeId}" in graph.`, 400);
+    await studioGraphRunner.submit({ jobId: job.jobId, mode: 'node', targetNodeId: nodeId, force: !!input?.force });
+    return { ok: true as const, jobId: job.jobId, mode: 'node' as const, nodeId };
+  },
+
+  /** Queue "Run From Here" execution starting at `nodeId` and flowing through all downstream dependents. */
+  async runFromNode(input: { jobId: string; nodeId: string; force?: boolean }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    const { graph } = await loadOrCreateGraph(job);
+    const nodeId = String(input?.nodeId ?? '');
+    let sub;
+    try {
+      sub = getSubgraphFromNode(graph, nodeId);
+    } catch (e: any) {
+      throw userError(String(e?.message ?? `Unknown node "${nodeId}".`), 400);
+    }
+    await studioGraphRunner.submit({ jobId: job.jobId, mode: 'from-node', targetNodeId: nodeId, force: !!input?.force });
+    return { ok: true as const, jobId: job.jobId, mode: 'from-node' as const, nodeId, affectedNodeIds: sub.nodeIds };
+  },
+
+  /** Return a node's latest `output.json` plus presigned URLs for any media artifacts. */
+  async getNodeArtifact(input: { jobId: string; nodeId: string }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    const store = graphStore();
+    const { graph } = await loadOrCreateGraph(job);
+    const node = graph.nodes.find((n) => n.id === String(input?.nodeId ?? ''));
+    if (!node) throw userError(`Unknown node "${input?.nodeId ?? ''}" in graph.`, 404);
+    const output = node.outputKey
+      ? await store.readOutputByKey(node.outputKey)
+      : node.cacheKey
+      ? await store.readCachedOutput(job.jobId, node.id, node.cacheKey)
+      : null;
+    if (!output) return { nodeId: node.id, status: node.status, output: null, artifacts: [] };
+    const artifacts = await Promise.all(
+      (output.artifacts ?? []).map(async (a) => ({
+        ...a,
+        url: await store.getSignedArtifactUrl(a.key),
+      })),
+    );
+    return { nodeId: node.id, status: node.status, output: { ...output, artifacts }, artifacts };
+  },
+
+  /** Realtime WebSocket channel for live `node-status` events on this job. */
+  async watchGraph(input: { jobId: string }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    return explainerProgress.getChannel('nodeStatus', job.jobId);
   },
 }));
