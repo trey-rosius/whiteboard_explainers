@@ -6,7 +6,7 @@
  *                           (Blocks Realtime channel, with a polling fallback), then the finished video.
  */
 import './styles.css';
-import { explainer, calendar } from 'aws-blocks';
+import { explainer, calendar, studioGraph } from 'aws-blocks';
 import { THEME_IDS, THEME_META } from '../explainer/engine/theme-list';
 import { CAPTION_META, CAPTION_STYLES, captionFit, type CaptionChoice } from '../explainer/engine/caption-list';
 import { LEVELS, LEVEL_META, isLevel, type Level } from '../explainer/engine/levels';
@@ -70,7 +70,24 @@ const STAGE_LABEL: Record<string, string> = {
 
 /** 9:16 "60s" aims at 55 s of narration so the ±10% length check keeps the short at or under a minute. */
 const SHORT_MIN = 0.92;
-const composer = { mode: 'single' as 'single' | 'batch' | 'story', topic: '', topics: '', brief: '', showBrief: false, minutes: 2, format: '16:9' as Format, theme: 'auto', captions: 'auto' as CaptionChoice, level: (isLevel(localStorage.getItem('composer-level')) ? localStorage.getItem('composer-level') : 'beginner') as Level, voiceId: '' };
+const composer = {
+  mode: 'single' as 'single' | 'marketing' | 'batch' | 'story',
+  topic: '',
+  topics: '',
+  brief: '',
+  showBrief: false,
+  showAdvanced: false,
+  minutes: 2,
+  format: '16:9' as Format,
+  theme: 'auto',
+  captions: 'auto' as CaptionChoice,
+  level: (isLevel(localStorage.getItem('composer-level')) ? localStorage.getItem('composer-level') : 'beginner') as Level,
+  voiceId: '',
+  preset: 'pas-ad' as 'pas-ad' | 'product-launch' | 'case-study' | 'listicle',
+  language: 'en' as 'en' | 'fr',
+  brandKitId: 'educloud-academy',
+};
+let brandKits: Array<{ id: string; name: string }> = [{ id: 'educloud-academy', name: 'EduCloud Academy (eCA)' }];
 /** Batch lines as the server will see them: "topic | notes", bullets stripped, blanks and duplicates dropped. */
 const batchLines = () => {
   const seen = new Set<string>();
@@ -233,6 +250,16 @@ async function loadVoices() {
   draw();
 }
 
+async function loadBrandKits() {
+  try {
+    const res = await (studioGraph as any).listBrandKits?.();
+    if (Array.isArray(res?.kits) && res.kits.length) {
+      brandKits = res.kits.map((k: any) => ({ id: k.id, name: k.name }));
+      draw();
+    }
+  } catch { /* keep default eCA */ }
+}
+
 async function loadLibrary(silent = false) {
   if (!silent) { library.loading = true; draw(); }
   try {
@@ -249,8 +276,44 @@ async function loadLibrary(silent = false) {
   draw();
 }
 
+async function submitMarketing(autoRender: boolean) {
+  const raw = composer.topic.trim();
+  if (submitting || raw.length < 3) return;
+  submitting = true; formError = ''; formNotice = ''; draw();
+  try {
+    const urlMatch = raw.match(/https?:\/\/\S+/i);
+    const landingPageUrl = urlMatch ? urlMatch[0] : undefined;
+    const topicText = raw.replace(/https?:\/\/\S+/gi, '').trim()
+      || (landingPageUrl ? new URL(landingPageUrl).hostname.replace(/^www\./, '') : raw);
+    const res = await (studioGraph as any).createMarketingCampaign({
+      topic: topicText,
+      brief: composer.brief.trim() || undefined,
+      landingPageUrl,
+      preset: composer.preset,
+      language: composer.language,
+      format: composer.format,
+      brandKitId: composer.brandKitId,
+      autoRender,
+    });
+    composer.topic = '';
+    composer.brief = '';
+    if (res?.jobId) {
+      if (autoRender) navigate(`?job=${encodeURIComponent(res.jobId)}`);
+      else navigate(`${location.pathname}#node-studio/${encodeURIComponent(res.jobId)}`);
+    }
+  } catch (err: any) {
+    formError = err?.message ?? String(err);
+  } finally {
+    submitting = false; draw();
+  }
+}
+
 async function submit(e: Event) {
   e.preventDefault();
+  if (composer.mode === 'marketing') {
+    await submitMarketing(true);
+    return;
+  }
   if (submitting || (composer.mode === 'story' ? !storyReady() : composer.mode === 'single' ? composer.topic.trim().length < 3 || (proof.on && !!proofBlocker()) : batchTopics().length === 0)) return;
   if (composer.mode === 'batch' && batchTopics().length > 10) { formError = `A batch holds up to 10 topics — you have ${batchTopics().length}.`; draw(); return; }
   submitting = true; formError = ''; formNotice = ''; draw();
@@ -390,6 +453,9 @@ function draw() {
     html`
       ${header()}
       <main class="${r.view === 'library' ? 'max-w-6xl' : 'max-w-7xl'} mx-auto px-4 sm:px-6 pt-5 sm:py-10 pb-28">${r.view === 'job' ? jobView() : r.view === 'calendar' ? calendarView() : libraryView()}</main>
+      <footer class="hidden sm:block max-w-6xl mx-auto px-6 pb-8 pt-2 text-[11px] font-mono text-zinc-600 flex items-center justify-between">
+        <span class="inline-flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500/70"></span>Cloud rendering · us-east-2</span>
+      </footer>
       ${tabBar()}
     `,
     appEl,
@@ -415,7 +481,15 @@ async function openBrandKitManager() {
   const el = document.createElement('div');
   document.body.appendChild(el);
   const { mountBrandKitManager } = await import('./node-studio/mount');
-  const mounted = mountBrandKitManager(el, { onClose: closeActiveOverlay });
+  const mounted = mountBrandKitManager(el, {
+    onClose: closeActiveOverlay,
+    onUpdated: (kits) => {
+      if (kits.length) {
+        brandKits = kits.map((k) => ({ id: k.id, name: k.name }));
+        draw();
+      }
+    },
+  });
   activeModalOverlay = { unmount: mounted.unmount, el };
 }
 
@@ -439,34 +513,24 @@ function header() {
   const view = currentRoute().view;
   return html`
     <header class="border-b border-zinc-800/80 bg-black/90 backdrop-blur sticky top-0 z-50 pt-[env(safe-area-inset-top)]">
-      <div class="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between">
-        <button class="flex items-center space-x-3 hover:opacity-80 transition" title="Video library" @click=${() => navigate(location.pathname)}>
+      <div class="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
+        <button class="flex items-center gap-2.5 hover:opacity-80 transition shrink-0 whitespace-nowrap" title="Video library" @click=${() => navigate(location.pathname)}>
           <div class="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-800 flex items-center justify-center text-white text-xs font-mono">⚡</div>
-          <span class="sm:hidden font-semibold text-sm tracking-tight text-white">Durable Studio</span>
-          <span class="hidden sm:inline font-semibold text-sm tracking-tight text-white">AWS Blocks</span>
-          <span class="hidden sm:inline text-[11px] font-mono px-1.5 py-0.5 rounded bg-zinc-900 border border-zinc-800 text-zinc-400">Durable Studio</span>
+          <span class="font-semibold text-sm tracking-tight text-white">Studio</span>
         </button>
-        <nav class="hidden sm:flex items-center gap-1 ml-4 mr-auto" aria-label="Main">
+        <nav class="hidden sm:flex items-center gap-1 whitespace-nowrap" aria-label="Main">
           ${navLink('Library', location.pathname, view !== 'calendar')}
-          ${navLink('Calendar', `${location.pathname}?view=calendar`, view === 'calendar', attentionCount())}
           <button
             type="button"
-            class="ml-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-[#FF7A18] to-[#FF3D81] text-white hover:brightness-110 transition whitespace-nowrap"
-            @click=${() => { void openMarketingCampaignModal(); }}
-          >✨ New Marketing Video</button>
-          <button
-            type="button"
-            class="px-2.5 py-1.5 rounded-lg text-xs text-zinc-300 border border-zinc-800 hover:border-zinc-600 hover:text-white transition whitespace-nowrap"
+            class="px-3 py-1.5 rounded-lg text-sm text-zinc-400 hover:text-white transition whitespace-nowrap"
             @click=${() => { void openBrandKitManager(); }}
-          >🎨 Brand Kits</button>
+          >Brand Kits</button>
+          ${navLink('Calendar', `${location.pathname}?view=calendar`, view === 'calendar', attentionCount())}
         </nav>
-        <div class="hidden lg:flex items-center space-x-4 text-xs font-mono text-zinc-400">
-          <div class="flex items-center space-x-1.5"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span><span class="text-zinc-300">Lambda durable functions</span></div>
-          <div class="h-3 w-px bg-zinc-800"></div><span>Remotion Lambda</span>
-          <div class="h-3 w-px bg-zinc-800"></div><span class="text-zinc-500">us-east-2</span>
+        <div class="flex items-center gap-4 shrink-0 whitespace-nowrap">
+          <button data-tour="tour" class="py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" title="Show the tour of the studio again" @click=${tour}>Tour</button>
+          <button class="py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" @click=${signOut}>Sign out</button>
         </div>
-        <button data-tour="tour" class="ml-auto sm:ml-4 py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" title="Show the tour of the studio again" @click=${tour}>Tour</button>
-        <button class="ml-4 py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" @click=${signOut}>Sign out</button>
       </div>
     </header>
   `;
@@ -503,8 +567,8 @@ function libraryView() {
   return html`
     <section class="space-y-6 sm:space-y-10">
       <div class="hidden sm:block space-y-2">
-        <h1 class="text-3xl sm:text-4xl font-semibold tracking-tight text-white">Whiteboard explainers, rendered in the cloud.</h1>
-        <p class="text-sm text-zinc-400 max-w-[65ch]">Claude writes and storyboards, you narrate, a validator and a vision QA pass harden every scene, and Remotion Lambda renders — orchestrated by a Lambda durable function.</p>
+        <h1 class="text-3xl sm:text-4xl font-semibold tracking-tight text-white">Create studio-grade videos in minutes.</h1>
+        <p class="text-sm text-zinc-400 max-w-[65ch]">Turn any topic, brief, or product link into branded explainers and high-converting ads.</p>
       </div>
       ${composerCard()}
       ${libraryGrid()}
@@ -576,88 +640,206 @@ function themePicker() {
 
 function composerCard() {
   const voice = voices.find((v) => v.id === composer.voiceId);
+  const topMode: 'single' | 'marketing' | 'batch' = composer.mode === 'story' ? 'single' : composer.mode;
+  const selectCls = 'w-full sm:w-auto bg-black border border-zinc-800 rounded-xl px-3 py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500';
+  const themeLabel = composer.theme === 'auto' ? 'Auto' : THEME_META[composer.theme as keyof typeof THEME_META].name;
+  const captionsLabel = composer.captions === 'auto' ? 'Auto' : CAPTION_META[composer.captions].name;
+  const styleLabel = composer.mode === 'story' ? 'Story' : proof.on ? 'Proof' : 'Explainer';
+  const lengthOptions = composer.format === '9:16'
+    ? [{ value: 0.5, label: '30s' }, { value: SHORT_MIN, label: '60s' }, { value: 1.5, label: '90s' }, { value: 2, label: '2 min' }, { value: 3, label: '3 min' }]
+    : [1, 2, 3, 5].map((m) => ({ value: m, label: `${m} min` }));
+
+  const canSubmit = !submitting && library.data?.quota?.remaining !== 0 && (
+    composer.mode === 'story'
+      ? storyReady()
+      : composer.mode === 'batch'
+        ? batchTopics().length > 0 && batchTopics().length <= 10
+        : composer.mode === 'marketing'
+          ? composer.topic.trim().length >= 3
+          : composer.topic.trim().length >= 3 && !(proof.on && proofBlocker())
+  );
+
   return html`
-    <form class="rounded-2xl bg-zinc-900/40 border border-zinc-800 p-4 sm:p-6 space-y-5" @submit=${submit}>
+    <form class="rounded-2xl bg-zinc-900/40 border border-zinc-800 p-4 sm:p-6 space-y-4" @submit=${submit}>
+      <!-- Top Mode Selector -->
       <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-3 w-full sm:w-auto">
-          <h2 class="text-sm font-semibold text-white tracking-tight">New ${composer.mode === 'batch' ? 'batch' : composer.mode === 'story' ? 'story' : 'video'}</h2>
-          ${seg<'single' | 'batch' | 'story'>([{ value: 'single', label: 'Single' }, { value: 'batch', label: 'Batch (up to 10)' }, { value: 'story', label: 'Story', hint: 'A short true story from your own photos and clips: a visit, a match, a day' }], composer.mode, (v) => { composer.mode = v; if (v === 'story' && composer.format === '16:9' && composer.minutes === 2) composer.format = '9:16'; })}
-        </div>
-        <span class="text-[11px] font-mono text-zinc-500"><span class="hidden sm:inline">${composer.mode === 'batch' ? 'queued via SQS · runs 5 at a time' : composer.mode === 'story' ? 'your photos → scripted → voiced → rendered · ≈ 4–6 min' : 'researched → scripted → voiced → rendered · ≈ 4–6 min'}${library.data?.quota ? ' · ' : ''}</span>${library.data?.quota ? quotaLabel(library.data.quota) : nothing}</span>
+        ${seg<'single' | 'marketing' | 'batch'>([
+          { value: 'single', label: 'Explainer' },
+          { value: 'marketing', label: 'Marketing Ad' },
+          { value: 'batch', label: 'Batch' },
+        ], topMode, (v) => {
+          composer.mode = v;
+          if (v === 'marketing') composer.format = '9:16';
+          if (v !== 'single') proof.on = false;
+        })}
+        ${library.data?.quota ? html`<span class="text-[11px] font-mono text-zinc-500">${quotaLabel(library.data.quota)}</span>` : nothing}
       </div>
+
+      <!-- Main Input -->
       ${composer.mode === 'batch'
-        ? html`<textarea rows="5" class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 resize-none font-mono"
-            placeholder=${'One topic per line — add notes after a |, e.g.\nConsistent hashing\nKafka consumer groups | use a ride-sharing example\nhttps://github.blog/changelog/ | the npm package firewall'}
+        ? html`<textarea rows="4" class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 resize-none font-mono"
+            placeholder=${'One topic per line — add notes after a |, e.g.\nConsistent hashing\nKafka consumer groups | use a ride-sharing example'}
             .value=${composer.topics} @input=${(e: Event) => { composer.topics = (e.target as HTMLTextAreaElement).value; draw(); }}></textarea>
-          <div class="text-[11px] font-mono ${batchTopics().length > 10 ? 'text-rose-400' : 'text-zinc-500'}">${batchTopics().length} topic${batchTopics().length === 1 ? '' : 's'}${batchLines().dups ? ` · ${batchLines().dups} duplicate${batchLines().dups > 1 ? 's' : ''} ignored` : ''}${batchTopics().length > 10 ? ' · max 10 per batch' : ''} · each one is researched first · same format, length, theme and voice</div>`
+          <div class="text-[11px] font-mono ${batchTopics().length > 10 ? 'text-rose-400' : 'text-zinc-500'}">${batchTopics().length} topic${batchTopics().length === 1 ? '' : 's'}${batchLines().dups ? ` · ${batchLines().dups} duplicate${batchLines().dups > 1 ? 's' : ''} ignored` : ''}${batchTopics().length > 10 ? ' · max 10 per batch' : ''}</div>`
+        : composer.mode === 'story'
+          ? storyFields()
+          : html`<input data-tour="topic"
+              class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-base text-white placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500"
+              placeholder="Paste a topic, brief, or product URL..."
+              .value=${composer.topic}
+              @input=${(e: Event) => { composer.topic = (e.target as HTMLInputElement).value; draw(); }}
+              maxlength="500"
+            />`}
+      ${(composer.mode === 'single' || composer.mode === 'marketing') && /https?:\/\//i.test(composer.topic)
+        ? html`<div class="-mt-2 text-[11px] font-mono text-zinc-500">${composer.mode === 'marketing' ? 'We will extract your product offer directly from that link.' : 'The research agent will read that link first.'}</div>`
         : nothing}
-      ${composer.mode === 'story' ? storyFields() : nothing}
-      ${composer.mode !== 'single' ? nothing : html`<input data-tour="topic"
-        class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-base text-white placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500"
-        placeholder="A topic, a headline or a link"
-        .value=${composer.topic}
-        @input=${(e: Event) => { composer.topic = (e.target as HTMLInputElement).value; draw(); }}
-        maxlength="500"
-      />`}
-      ${composer.mode !== 'single' ? nothing : html`<div class="space-y-1.5">
-        <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Style</div>
-        ${seg<'standard' | 'proof'>([
-          { value: 'standard', label: 'Explainer', hint: 'Animated boards drawn while you narrate' },
-          { value: 'proof', label: 'Proof · on camera + sources', hint: 'You talk to camera between screenshots of the real sources, the quoted lines highlighted' },
-        ], proof.on ? 'proof' : 'standard', (v) => { proof.on = v === 'proof'; if (proof.on) composer.voiceId = 'self'; })}
+      ${composer.mode === 'single' && proof.on ? proofFields() : nothing}
+
+      <!-- Single Clean Inline Row of Core Choices -->
+      <div class="flex flex-wrap items-end gap-3" data-tour="shape">
+        ${composer.mode === 'marketing' ? html`
+          <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Preset</div>
+            <select class=${selectCls} @change=${(e: Event) => { composer.preset = (e.target as HTMLSelectElement).value as any; draw(); }}>
+              <option value="pas-ad" ?selected=${composer.preset === 'pas-ad'}>PAS Ad (30–45s)</option>
+              <option value="product-launch" ?selected=${composer.preset === 'product-launch'}>Product Launch (45–60s)</option>
+              <option value="case-study" ?selected=${composer.preset === 'case-study'}>Case Study (30–45s)</option>
+              <option value="listicle" ?selected=${composer.preset === 'listicle'}>Listicle (45s)</option>
+            </select>
+          </div>
+          <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Brand Kit</div>
+            <select class=${selectCls} @change=${(e: Event) => { composer.brandKitId = (e.target as HTMLSelectElement).value; draw(); }}>
+              ${brandKits.map((k) => html`<option value=${k.id} ?selected=${k.id === composer.brandKitId}>${k.name}</option>`)}
+            </select>
+          </div>
+          <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Language</div>
+            ${seg<'en' | 'fr'>([{ value: 'en', label: 'EN' }, { value: 'fr', label: 'FR' }], composer.language, (v) => { composer.language = v; })}
+          </div>
+          <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Format</div>
+            ${seg<Format>([{ value: '9:16', label: '9:16' }, { value: '16:9', label: '16:9' }], composer.format, (v) => { composer.format = v; })}
+          </div>
+        ` : html`
+          <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Format</div>
+            ${seg<Format>([{ value: '16:9', label: '16:9' }, { value: '9:16', label: '9:16' }], composer.format, (v) => {
+              composer.format = v;
+              if (v === '9:16' && composer.minutes > 3) composer.minutes = SHORT_MIN;
+              if (v === '16:9' && composer.minutes < 1) composer.minutes = 2;
+            })}
+          </div>
+          ${composer.mode === 'story' ? nothing : html`
+          <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Length</div>
+            <select class=${selectCls} @change=${(e: Event) => { composer.minutes = Number((e.target as HTMLSelectElement).value); draw(); }}>
+              ${lengthOptions.map((o) => html`<option value=${o.value} ?selected=${composer.minutes === o.value}>${o.label}</option>`)}
+            </select>
+          </div>`}
+          <div class="w-full sm:w-auto space-y-1" data-tour="voice">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Voice</div>
+            <select class=${selectCls} title=${voice?.description ?? ''} @change=${(e: Event) => { composer.voiceId = (e.target as HTMLSelectElement).value; draw(); }}>
+              <option value="self" ?selected=${composer.voiceId === 'self'}>My own voice (record)</option>
+              ${voices.map((v) => html`<option value=${v.id} ?selected=${v.id === composer.voiceId}>${v.name}</option>`)}
+            </select>
+          </div>
+          <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Brand Kit</div>
+            <select class=${selectCls} @change=${(e: Event) => { composer.brandKitId = (e.target as HTMLSelectElement).value; draw(); }}>
+              ${brandKits.map((k) => html`<option value=${k.id} ?selected=${k.id === composer.brandKitId}>${k.name}</option>`)}
+            </select>
+          </div>
+        `}
       </div>
-      ${proof.on ? proofFields() : nothing}`}
-      ${composer.mode === 'single' && /https?:\/\//i.test(composer.topic) ? html`<div class="-mt-3 text-[11px] font-mono text-zinc-500">The research agent will read that link first.</div>` : nothing}
-      ${composer.mode === 'story' ? nothing : composer.showBrief
-        ? html`<textarea data-tour="brief" rows="3" class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-3 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 resize-none"
-            placeholder="Optional notes: audience, running example, must-cover points, facts you already know (they are still verified)…" .value=${composer.brief} maxlength="2000"
-            @input=${(e: Event) => (composer.brief = (e.target as HTMLTextAreaElement).value)}></textarea>`
-        : html`<button data-tour="brief" type="button" class="py-1 text-left text-xs font-mono text-zinc-500 hover:text-zinc-200" @click=${() => { composer.showBrief = true; draw(); }}>+ add direction (audience, example, must-cover points)</button>`}
-      <div class="flex flex-wrap items-end gap-4 sm:gap-6" data-tour="shape">
-        <div class="w-full sm:w-auto space-y-1.5">
-          <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Format</div>
-          ${seg<Format>([{ value: '16:9', label: '▭ 16:9 · YouTube' }, { value: '9:16', label: '▯ 9:16 · TikTok / Shorts' }], composer.format, (v) => {
-            composer.format = v;
-            if (v === '9:16' && composer.minutes > 3) composer.minutes = SHORT_MIN;
-            if (v === '16:9' && composer.minutes < 2) composer.minutes = 2;
-          })}
+
+      <!-- Collapsed Advanced Toggle + Action Buttons -->
+      <div class="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-zinc-800/70">
+        <button
+          type="button"
+          class="inline-flex items-center gap-2 text-xs text-zinc-400 hover:text-white transition py-1"
+          aria-expanded=${composer.showAdvanced}
+          @click=${() => { composer.showAdvanced = !composer.showAdvanced; draw(); }}
+        >
+          <span>Customize style, captions & advanced ${composer.showAdvanced ? '▾' : '▸'}</span>
+          ${!composer.showAdvanced ? html`<span class="hidden sm:inline-flex items-center px-2 py-0.5 rounded-md bg-zinc-900 border border-zinc-800 text-[10px] font-mono text-zinc-500">Theme: ${themeLabel} · Captions: ${captionsLabel}${composer.mode !== 'marketing' && styleLabel !== 'Explainer' ? ` · ${styleLabel}` : ''}</span>` : nothing}
+        </button>
+
+        <div class="flex items-center gap-2 w-full sm:w-auto justify-end" data-tour="generate">
+          ${composer.mode === 'marketing' ? html`
+            <button
+              type="button"
+              ?disabled=${!canSubmit}
+              @click=${() => { void submitMarketing(false); }}
+              class="rounded-xl border border-zinc-700 bg-zinc-900/80 hover:border-zinc-500 text-zinc-200 text-xs font-medium px-4 py-2.5 transition disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+            >Open in Node Studio</button>
+          ` : nothing}
+          <button
+            class="flex-1 sm:flex-none rounded-xl bg-white text-black text-sm font-semibold px-6 py-2.5 hover:bg-zinc-200 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+            title=${composer.mode === 'story' ? storyBlocker() : ''}
+            ?disabled=${!canSubmit}
+          >${submitting ? 'Queueing…' : composer.mode === 'batch' ? `Generate ${batchTopics().length || ''} Video${batchTopics().length === 1 ? '' : 's'}` : 'Generate Video'}</button>
         </div>
-        ${composer.mode === 'story' ? nothing : html`<div class="w-full sm:w-auto space-y-1.5">
-          <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Length</div>
-          ${seg<number>(composer.format === '9:16' ? [{ value: 0.5, label: '30s' }, { value: SHORT_MIN, label: '60s' }, { value: 1.5, label: '90s' }, { value: 2, label: '2m' }, { value: 3, label: '3m' }] : [1, 2, 3, 5].map((m) => ({ value: m, label: `${m} min` })), composer.minutes, (v) => (composer.minutes = v))}
+      </div>
+
+      <!-- Progressive Disclosure: Style, Level, Direction, Theme & Captions -->
+      ${composer.showAdvanced ? html`
+        <div class="pt-3 border-t border-zinc-800/70 space-y-5 animate-rise" data-tour="look">
+          ${composer.mode !== 'marketing' ? html`
+            <div class="flex flex-wrap items-end gap-4">
+              ${composer.mode !== 'batch' ? html`
+                <div class="space-y-1.5">
+                  <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Style</div>
+                  ${seg<'standard' | 'proof' | 'story'>([
+                    { value: 'standard', label: 'Explainer', hint: 'Animated boards drawn while you narrate' },
+                    { value: 'proof', label: 'Proof', hint: 'On camera + highlighted source screenshots' },
+                    { value: 'story', label: 'Story', hint: 'Short true story from your own photos and clips' },
+                  ], composer.mode === 'story' ? 'story' : proof.on ? 'proof' : 'standard', (v) => {
+                    if (v === 'story') {
+                      composer.mode = 'story';
+                      proof.on = false;
+                      if (composer.format === '16:9' && composer.minutes === 2) composer.format = '9:16';
+                    } else {
+                      composer.mode = 'single';
+                      proof.on = v === 'proof';
+                      if (proof.on) composer.voiceId = 'self';
+                    }
+                  })}
+                </div>
+              ` : nothing}
+              ${composer.mode !== 'story' ? html`
+                <div class="space-y-1.5">
+                  <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Level</div>
+                  ${seg<Level>(LEVELS.map((l) => ({ value: l, label: LEVEL_META[l].name, hint: LEVEL_META[l].who })), composer.level, (v) => { composer.level = v; localStorage.setItem('composer-level', v); })}
+                </div>
+              ` : nothing}
+            </div>
+          ` : nothing}
+
+          ${composer.mode !== 'story' ? html`
+            <div class="space-y-1.5">
+              <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Direction / Notes (Optional)</div>
+              <textarea data-tour="brief" rows="2" class="w-full bg-black border border-zinc-800 rounded-xl px-4 py-2.5 text-sm text-zinc-200 placeholder:text-zinc-600 focus:outline-none focus:border-zinc-500 resize-none"
+                placeholder="Audience, running example, offer details, or must-cover points…" .value=${composer.brief} maxlength="2000"
+                @input=${(e: Event) => (composer.brief = (e.target as HTMLTextAreaElement).value)}></textarea>
+            </div>
+          ` : nothing}
+
+          <div class="space-y-1.5">
+            <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Theme · <span class="normal-case tracking-normal text-zinc-300">${themeLabel}</span></div>
+            ${themePicker()}
+          </div>
+          <div class="space-y-1.5">
+            <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Captions · <span class="normal-case tracking-normal text-zinc-300">${captionsLabel}</span></div>
+            ${captionPicker()}
+          </div>
         </div>
-        <div class="w-full sm:w-auto space-y-1.5">
-          <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Level</div>
-          ${seg<Level>(LEVELS.map((l) => ({ value: l, label: LEVEL_META[l].name, hint: LEVEL_META[l].who })), composer.level, (v) => { composer.level = v; localStorage.setItem('composer-level', v); })}
-        </div>`}
-        <div class="w-full sm:w-auto space-y-1.5" data-tour="voice">
-          <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Voice</div>
-          <select class="w-full sm:w-auto bg-black border border-zinc-800 rounded-xl px-3 py-2.5 sm:py-2 text-xs text-zinc-200 focus:outline-none focus:border-zinc-500" title=${voice?.description ?? ''}
-            @change=${(e: Event) => { composer.voiceId = (e.target as HTMLSelectElement).value; draw(); }}>
-            <option value="self" ?selected=${composer.voiceId === 'self'}>My own voice (I'll record it)</option>
-            ${voices.map((v) => html`<option value=${v.id} ?selected=${v.id === composer.voiceId}>${v.name}</option>`)}
-          </select>
-        </div>
-      </div>
-      <div class="space-y-5" data-tour="look">
-      <div class="space-y-1.5">
-        <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Theme · <span class="normal-case tracking-normal text-zinc-300">${composer.theme === 'auto' ? 'Auto' : THEME_META[composer.theme as keyof typeof THEME_META].name}</span></div>
-        ${themePicker()}
-      </div>
-      <div class="space-y-1.5">
-        <div class="text-[11px] font-mono uppercase tracking-wider text-zinc-500">Captions · <span class="normal-case tracking-normal text-zinc-300">${composer.captions === 'auto' ? 'Auto' : CAPTION_META[composer.captions].name}</span>${composer.theme === 'auto' ? nothing : html` <span class="normal-case tracking-normal text-zinc-600">· rated for ${THEME_META[composer.theme as keyof typeof THEME_META].name}, ${composer.format === '9:16' ? 'Shorts' : 'landscape'}</span>`}</div>
-        ${captionPicker()}
-      </div>
-      </div>
-      <div class="flex justify-end" data-tour="generate">
-        <button class="w-full sm:w-auto rounded-xl bg-white text-black text-sm font-semibold px-6 py-3 sm:py-2.5 hover:bg-zinc-200 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed"
-          title=${composer.mode === 'story' ? storyBlocker() : ''}
-          ?disabled=${submitting || library.data?.quota?.remaining === 0 || (composer.mode === 'story' ? !storyReady() : composer.mode === 'single' ? composer.topic.trim().length < 3 || (proof.on && !!proofBlocker()) : batchTopics().length === 0 || batchTopics().length > 10)}>${submitting ? 'Queueing…' : composer.mode === 'batch' ? `Queue ${batchTopics().length || ''} video${batchTopics().length === 1 ? '' : 's'} →` : composer.mode === 'story' ? 'Generate story →' : 'Generate video →'}</button>
-      </div>
+      ` : nothing}
+
       ${composer.mode === 'story' && storyBlocker() ? html`<p class="text-xs text-zinc-500 text-right">${storyBlocker()}</p>` : nothing}
       ${composer.mode === 'single' && proof.on && proofBlocker() ? html`<p class="text-xs text-zinc-500 text-right">${proofBlocker()}</p>` : nothing}
       ${cropModal()}
-      ${composer.voiceId === 'self' ? html`<p class="text-xs text-zinc-400">The script is researched and written first, then the video waits for you to record it. Other videos keep running in the meantime.</p>` : nothing}
+      ${composer.mode !== 'marketing' && composer.voiceId === 'self' ? html`<p class="text-xs text-zinc-400">The script is researched and written first, then the video waits for you to record it.</p>` : nothing}
       ${formError ? html`<p class="text-xs font-mono text-rose-400">${formError}</p>` : nothing}
       ${formNotice ? html`<p class="text-xs font-mono text-emerald-400">${formNotice}</p>` : nothing}
     </form>
@@ -1060,6 +1242,7 @@ requireSignIn(appEl).then(() => {
   initProof(draw);
   initCalendar({ draw, navigate, voices: () => voices });
   loadVoices();
+  loadBrandKits();
   onRoute();
   // First visit on this browser: show the tour once the page has drawn.
   if (!tourSeen() && currentRoute().view === 'library') setTimeout(tour, 800);
