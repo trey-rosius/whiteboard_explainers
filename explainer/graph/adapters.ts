@@ -193,6 +193,29 @@ const scriptExecutor: NodeExecutor<Extract<StudioNode, { kind: 'script' }>> = {
   },
 };
 
+const PHASE1_PLAN_CANDIDATES = ['plan.r4.json', 'plan.r3.json', 'plan.r2.json', 'plan.r1.json', 'plan.r0.json', 'plan.json'];
+
+async function readLatestPhase1Plan(
+  store: NodeExecutionContext['store'],
+  jobId: string,
+): Promise<{ plan: RenderPlan; relPath: string } | null> {
+  for (const relPath of PHASE1_PLAN_CANDIDATES) {
+    const candidate = await store.readJobJson<RenderPlan>(jobId, relPath);
+    if (candidate && Array.isArray(candidate.scenes) && candidate.scenes.length > 0) {
+      return { plan: candidate, relPath };
+    }
+  }
+  return null;
+}
+
+async function refreshS3Url(store: NodeExecutionContext['store'], url: string): Promise<string> {
+  const m = url.match(/explainer\/[^?]+/);
+  if (m && /^https?:\/\//.test(url) && url.includes('X-Amz-Signature')) {
+    return store.getSignedArtifactUrl(decodeURIComponent(m[0]));
+  }
+  return url;
+}
+
 const storyboardMockExecutor: NodeExecutor<Extract<StudioNode, { kind: 'storyboard' }>> = {
   async execute(node, upstream, ctx) {
     const src = findUpstreamByKind(upstream, 'source');
@@ -203,6 +226,7 @@ const storyboardMockExecutor: NodeExecutor<Extract<StudioNode, { kind: 'storyboa
     return {
       data: {
         spec,
+        isMockSpec: true,
         sceneCount: spec.scenes.length,
         format: node.config.format,
         theme: spec.theme,
@@ -217,6 +241,21 @@ const storyboardBedrockExecutor: NodeExecutor<Extract<StudioNode, { kind: 'story
     if (ctx.delegates?.runStoryboard) {
       const data = await ctx.delegates.runStoryboard({ node, upstream, job: ctx.job });
       return { data };
+    }
+    // Reuse an already-generated Phase 1 RenderPlan (plan.r1.json / plan.r0.json) if present on this job.
+    const phase1 = await readLatestPhase1Plan(ctx.store, ctx.jobId);
+    if (phase1) {
+      return {
+        data: {
+          fromPhase1Plan: true,
+          planFile: phase1.relPath,
+          sceneCount: phase1.plan.scenes.length,
+          format: phase1.plan.format,
+          theme: phase1.plan.theme,
+          captions: phase1.plan.captions,
+          scenes: phase1.plan.scenes.map((s) => ({ id: s.id, kind: s.kind })),
+        },
+      };
     }
     // Reuse an already-generated spec from S3 if present on this job.
     const saved = await ctx.store.readJobJson<{ specKey?: string }>(ctx.jobId, 'script-final.json');
@@ -292,6 +331,26 @@ const voiceElevenLabsExecutor: NodeExecutor<Extract<StudioNode, { kind: 'voice' 
         cacheKey: ctx.cacheKey,
       });
       return { data: res.data, artifacts: res.artifacts };
+    }
+    // Preserve real ElevenLabs per-scene audio from Phase 1 plan.r*.json instead of overwriting with a 16-byte mock wav!
+    const phase1 = await readLatestPhase1Plan(ctx.store, ctx.jobId);
+    const firstAudioScene = phase1?.plan.scenes.find((s) => s.audio?.src);
+    if (phase1 && firstAudioScene?.audio?.src) {
+      const audioUrl = await refreshS3Url(ctx.store, firstAudioScene.audio.src);
+      const m = firstAudioScene.audio.src.match(/explainer\/[^?]+/);
+      const key = m ? decodeURIComponent(m[0]) : firstAudioScene.audio.src;
+      return {
+        data: {
+          fromPhase1Plan: true,
+          provider: 'elevenlabs',
+          mode: node.config.mode,
+          voiceId: node.config.voiceId ?? 'young-jamal',
+          voiceName: node.config.voiceName ?? 'Young Jamal',
+          sceneCount: phase1.plan.scenes.filter((s) => s.audio?.src).length,
+          audioUrl,
+        },
+        artifacts: [{ name: 'voice-preview.mp3', key, contentType: 'audio/mpeg', url: audioUrl }],
+      };
     }
     return voiceMockExecutor.execute(node, upstream, ctx);
   },
@@ -615,20 +674,19 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
     let plan: RenderPlan | null = null;
     let compileIssues: Array<{ code: string; message: string }> = [];
 
-    // If this job already has a timed, voiced `plan.json` in S3 (Phase 1 finished video),
+    // If this job already has a timed, voiced `plan.r*.json` in S3 (Phase 1 finished video),
     // preserve its exact Young Jamal audio + word timings + animated boards, and layer on
     // the Node Studio's uploaded backdrop / music / caption overrides!
-    const existingPlan = !rawSpec ? await ctx.store.readJobJson<RenderPlan>(ctx.jobId, 'plan.json') : null;
+    const phase1 = !rawSpec || sb?.data?.fromPhase1Plan || sb?.data?.isMockSpec
+      ? await readLatestPhase1Plan(ctx.store, ctx.jobId)
+      : null;
+    const existingPlan = phase1?.plan ?? null;
     if (existingPlan && Array.isArray(existingPlan.scenes) && existingPlan.scenes.length > 0) {
-      // Refresh presigned URLs for any S3-backed scene audio if it was previously presigned or relative
+      // Refresh presigned URLs for every S3-backed scene audio so Remotion Lambda never hits expired signatures
       const scenes = await Promise.all(
         existingPlan.scenes.map(async (sc) => {
           if (!sc.audio?.src) return sc;
-          const m = sc.audio.src.match(/explainer\/[^?]+/);
-          if (m && /^https?:\/\//.test(sc.audio.src) && sc.audio.src.includes('X-Amz-Signature')) {
-            return { ...sc, audio: { ...sc.audio, src: await ctx.store.getSignedArtifactUrl(decodeURIComponent(m[0])) } };
-          }
-          return sc;
+          return { ...sc, audio: { ...sc.audio, src: await refreshS3Url(ctx.store, sc.audio.src) } };
         }),
       );
       plan = {

@@ -4,7 +4,7 @@
  */
 import React, { createContext, useContext } from 'react';
 import { SourceView, TalkView } from './source';
-import { AbsoluteFill, Img, OffthreadVideo, staticFile } from 'remotion';
+import { AbsoluteFill, Img, Loop, OffthreadVideo, staticFile } from 'remotion';
 import type { PlanElement, PlanScene, RenderPlan, SceneState } from '../engine/plan';
 import { effectiveSpec, foldScene } from '../engine/plan';
 import { CAPTION, CONTENT, HEADING, arrowEnd, arrowGeometry, footprint, groupRect, quadPoint, quadTangent, wrapText, textWidth, OVERLAY_TEXT, arrowLabelRect, arrowLabelSide, type Format, type Geometry, type Pt, type Rect } from '../engine/layout';
@@ -69,18 +69,20 @@ const SceneLayer: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: number; 
       {!picture && plan.backdrop?.src ? (
         <AbsoluteFill style={{ overflow: 'hidden', pointerEvents: 'none' }}>
           {plan.backdrop.type === 'video' ? (
-            <OffthreadVideo
-              src={/^https?:\/\//.test(plan.backdrop.src) ? plan.backdrop.src : staticFile(plan.backdrop.src)}
-              muted
-              style={{
-                width: '100%',
-                height: '100%',
-                objectFit: 'cover',
-                opacity: plan.backdrop.opacity ?? 0.34,
-                filter: plan.backdrop.blur ? `blur(${plan.backdrop.blur}px)` : undefined,
-                transform: 'scale(1.04)',
-              }}
-            />
+            <Loop durationInFrames={180}>
+              <OffthreadVideo
+                src={/^https?:\/\//.test(plan.backdrop.src) ? plan.backdrop.src : staticFile(plan.backdrop.src)}
+                muted
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'cover',
+                  opacity: plan.backdrop.opacity ?? 0.34,
+                  filter: plan.backdrop.blur ? `blur(${plan.backdrop.blur}px)` : undefined,
+                  transform: 'scale(1.04)',
+                }}
+              />
+            </Loop>
           ) : (
             <Img
               src={/^https?:\/\//.test(plan.backdrop.src) ? plan.backdrop.src : staticFile(plan.backdrop.src)}
