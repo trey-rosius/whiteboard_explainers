@@ -90,17 +90,49 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
     finish();
   };
 
-  /** Advances after a sign-in call: signed in, or a challenge to answer. */
+  /** Advances after a sign-in or sign-up call: signed in, or a challenge to answer. */
   const advance = (s: AuthState, viaCode: boolean) => {
     if (s.state === 'signedIn') { done(viaCode); return; }
     if (s.error) throw new Error(s.error);
-    pending = s.actions?.find((a) => a.name === 'confirmSignIn');
+    pending = s.actions?.find((a) => a.name === 'confirmSignIn' || a.name === 'confirmSignUp');
     if (!pending) throw new Error('This account can’t sign in that way. Use an emailed code.');
+  };
+
+  /** Random one-time password required by Cognito signUp even for passwordless EMAIL_OTP users. */
+  const randomPassword = () => {
+    const buf = new Uint32Array(3);
+    crypto.getRandomValues(buf);
+    return `St!${Array.from(buf, (n) => n.toString(36)).join('')}Aa9`;
   };
 
   const sendCode = () => step(async () => {
     email = email.trim().toLowerCase();
-    advance(await api.setAuthState({ action: 'signIn', username: email, password: '' }), true);
+    const s: AuthState = await api.setAuthState({ action: 'signIn', username: email, password: '' });
+    if (s.state === 'signedIn' || (!s.error && s.actions?.some((a) => a.name === 'confirmSignIn'))) {
+      advance(s, true);
+      if (pending) view = 'code';
+      return;
+    }
+    // New user (Cognito masks UserNotFound as "Incorrect username or password"): auto-register via email code.
+    const msg = s.error ?? '';
+    if (/not exist|not found|incorrect username|not confirmed/i.test(msg)) {
+      const signUpState: AuthState = await api.setAuthState({
+        action: 'signUp',
+        username: email,
+        password: randomPassword(),
+        email,
+        autoSignIn: 'true',
+      });
+      if (signUpState.error && /already exists|exists/i.test(signUpState.error)) {
+        const resendState: AuthState = await api.setAuthState({ action: 'resendSignUpCode', username: email });
+        advance(resendState, true);
+      } else {
+        advance(signUpState, true);
+      }
+      if (pending) view = 'code';
+      return;
+    }
+    advance(s, true);
     if (pending) view = 'code';
   });
 
@@ -114,7 +146,21 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
   });
 
   const submitCode = (code: string) => step(async () => {
-    advance(await api.setAuthState({ action: 'confirmSignIn', ...hiddenValues(pending!), code: code.trim() }), true);
+    const trimmed = code.trim();
+    if (pending?.name === 'confirmSignUp') {
+      const confirmed: AuthState = await api.setAuthState({ action: 'confirmSignUp', username: email, code: trimmed });
+      if (confirmed.error) throw new Error(confirmed.error);
+      if (confirmed.state === 'signedIn') { done(true); return; }
+      if (confirmed.actions?.some((a) => a.name === 'autoSignIn')) {
+        advance(await api.setAuthState({ action: 'autoSignIn', username: email }), true);
+        if (pending) view = 'code';
+        return;
+      }
+      advance(await api.setAuthState({ action: 'signIn', username: email, password: '' }), true);
+      if (pending) view = 'code';
+      return;
+    }
+    advance(await api.setAuthState({ action: 'confirmSignIn', ...hiddenValues(pending!), code: trimmed }), true);
   });
 
   const savePasskey = () => step(async () => {

@@ -220,13 +220,13 @@ export const explainerProgress = new Realtime(scope, 'explainer-progress', {
 /** Shared with the pipeline Lambda (it reads the same Secrets Manager secret) to authenticate `report` calls. */
 export const progressToken = new Secret(scope, 'progress-token', { name: 'video-explainer/progress-token', generate: true });
 
-// ─── Sign-in: passkey, with an emailed code as the backup. No passwords, and no open sign-up: ─────
-// the only account is created in index.cdk.ts. Passkeys are tied to this domain, so moving the app re-enrols them.
+// ─── Sign-in: passkey, with an emailed code as the backup. No passwords; open self-sign-up ─────
+// lets anyone create an account with an email code (gated by free-video-limit in SSM).
 const auth = new AuthCognito(scope, 'auth', {
   signInWith: 'email',
   authFlowType: 'USER_AUTH',
   preferredChallenge: 'EMAIL_OTP',
-  selfSignUp: false,
+  selfSignUp: true,
   mfa: 'off',
   enablePasskeys: true,
   webAuthnRelyingParty: { id: 'studio.educloud.academy', origins: ['https://studio.educloud.academy'], userVerification: 'required' },
