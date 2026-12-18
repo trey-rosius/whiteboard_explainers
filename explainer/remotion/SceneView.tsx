@@ -116,10 +116,45 @@ const SceneLayer: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: number; 
   const fadeIn = scene.fadeIn ? easeOutCubic(prog(frame, 0, 10)) : 1;
   const fadeOut = scene.fadeOut ? 1 - prog(frame, scene.durationInFrames - 9, 9) : 1;
   const picture = scene.kind === 'media' || scene.kind === 'numbers' || scene.kind === 'talk';
+  const hasTitleHero = scene.kind === 'title' && !!plan.titleMedia?.src;
+  const titleHeroSrc = hasTitleHero
+    ? (/^https?:\/\//.test(plan.titleMedia!.src) ? plan.titleMedia!.src : staticFile(plan.titleMedia!.src))
+    : null;
+  const titleHeroScale = lerp(1, 1.06, clamp01(frame / Math.max(1, scene.durationInFrames)));
+  // Ensure razor-sharp white title typography over the full-bleed Title Hero video/image regardless of theme lightness
+  const titleTheme: Theme = hasTitleHero
+    ? { ...theme, bg: '#05070D', ink: '#FFFFFF', inkSoft: 'rgba(255,255,255,0.86)', inkFaint: 'rgba(255,255,255,0.58)' }
+    : theme;
   return (
     <AbsoluteFill>
-      {picture ? <AbsoluteFill style={{ background: '#000' }} /> : <Background theme={theme} frame={frame} seed={plan.id} width={plan.width} height={plan.height} />}
-      {!picture && plan.backdrop?.src ? (
+      {picture || hasTitleHero ? <AbsoluteFill style={{ background: '#05070D' }} /> : <Background theme={theme} frame={frame} seed={plan.id} width={plan.width} height={plan.height} />}
+      {hasTitleHero && titleHeroSrc ? (
+        <AbsoluteFill style={{ overflow: 'hidden', pointerEvents: 'none' }}>
+          {plan.titleMedia!.type === 'video' ? (
+            <Loop durationInFrames={150}>
+              <OffthreadVideo
+                src={titleHeroSrc}
+                muted
+                style={{ width: '100%', height: '100%', objectFit: 'cover' }}
+              />
+            </Loop>
+          ) : (
+            <Img
+              src={titleHeroSrc}
+              style={{ width: '100%', height: '100%', objectFit: 'cover', transform: `scale(${titleHeroScale})` }}
+            />
+          )}
+          {/* Cinematic dark scrim so bold title typography and captions stay 100% legible */}
+          <div
+            style={{
+              position: 'absolute',
+              inset: 0,
+              background: 'linear-gradient(to bottom, rgba(5,7,13,0.58) 0%, rgba(5,7,13,0.44) 45%, rgba(5,7,13,0.78) 100%)',
+            }}
+          />
+        </AbsoluteFill>
+      ) : null}
+      {!picture && !hasTitleHero && plan.backdrop?.src ? (
         <AbsoluteFill style={{ overflow: 'hidden', pointerEvents: 'none' }}>
           {plan.backdrop.type === 'video' ? (
             <Loop durationInFrames={180}>
@@ -156,7 +191,7 @@ const SceneLayer: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: number; 
           : scene.kind === 'talk' ? <TalkView plan={plan} scene={scene} frame={frame} theme={theme} />
           : scene.kind === 'media' ? <MediaView plan={plan} scene={scene} frame={frame} theme={theme} />
           : scene.kind === 'numbers' ? <NumbersView plan={plan} scene={scene} frame={frame} theme={theme} />
-          : scene.kind === 'title' ? (!scene.title?.style || scene.title.style === 'classic' ? <TitleCard plan={plan} scene={scene} frame={frame} theme={theme} /> : <TitleDesign plan={plan} scene={scene} frame={frame} theme={theme} />) : <Board plan={plan} scene={scene} frame={frame} theme={theme} />}
+          : scene.kind === 'title' ? (!scene.title?.style || scene.title.style === 'classic' ? <TitleCard plan={plan} scene={scene} frame={frame} theme={titleTheme} /> : <TitleDesign plan={plan} scene={scene} frame={frame} theme={titleTheme} />) : <Board plan={plan} scene={scene} frame={frame} theme={theme} />}
       </AbsoluteFill>
     </AbsoluteFill>
   );

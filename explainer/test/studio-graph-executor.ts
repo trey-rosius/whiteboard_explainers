@@ -251,9 +251,9 @@ function buildMockGraph(jobId: string): StudioGraph {
   assert.ok(boardScene, 'board scene must remain intact');
   assert.ok(boardScene.elements.length > 0 && boardScene.actions.length > 0, 'board elements and cue steps must never be overwritten');
   assert.equal(compiledPlan.backdrop, undefined, 'global backdrop must NOT be set by default');
-  assert.ok(Array.isArray(compiledPlan.brollCutaways) && compiledPlan.brollCutaways.length >= 1, 'brollCutaways must be emitted for cutaway assets');
-  assert.equal(compiledPlan.brollCutaways[0].type, 'image');
-  assert.equal(compiledPlan.brollCutaways[0].startFrame, 0);
+  assert.equal(compiledPlan.brollCutaways, undefined, 'default title-hero must NOT interrupt board scenes with cutaways');
+  assert.ok(compiledPlan.titleMedia?.src, 'default title-hero should set plan.titleMedia for the Title Card only');
+  assert.equal(compiledPlan.titleMedia.type, 'image');
 
   // Step D: Test omni-veo .mp4 B-roll with `scene-slots` -> full-opacity video cutaways, NO global backdrop
   const veoKey = 'explainer/ex-ultra-bridge/nodes/visual/uploads/broll.mp4';

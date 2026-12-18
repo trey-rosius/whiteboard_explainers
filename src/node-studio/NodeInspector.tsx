@@ -543,11 +543,12 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                           <label className={labelCls}>B-Roll Placement</label>
                           <select
                             className={inputCls}
-                            value={node.config.brollPlacement ?? 'cutaway-beats'}
+                            value={node.config.brollPlacement ?? 'title-hero'}
                             onChange={(e) => patchConfig({ brollPlacement: e.target.value })}
                           >
-                            <option value="cutaway-beats">Cutaway Beats (Default) — 2–3 narrative beats (3.5s each)</option>
-                            <option value="opening-hook">Opening Hook — first 4s over hook narration</option>
+                            <option value="title-hero">Title Card Hero (Default) — behind Title only, boards 100% pure</option>
+                            <option value="opening-hook">Opening Hook — full-screen B-roll for first 4s</option>
+                            <option value="cutaway-beats">Cutaway Beats — 2–3 full-screen beats across scenes</option>
                             <option value="scene-slots">Scene Slots — pick exact scene numbers</option>
                           </select>
                         </div>

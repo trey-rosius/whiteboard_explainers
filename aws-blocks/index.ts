@@ -2093,7 +2093,7 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
         ...(updatedNode.kind === 'visual'
           ? {
               blendMode: updatedNode.config.blendMode ?? 'cutaway',
-              brollPlacement: updatedNode.config.brollPlacement ?? 'cutaway-beats',
+              brollPlacement: updatedNode.config.brollPlacement ?? 'title-hero',
               sceneSlots: updatedNode.config.sceneSlots,
             }
           : {}),

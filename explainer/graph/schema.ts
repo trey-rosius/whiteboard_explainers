@@ -99,7 +99,7 @@ export const VisualNodeSchema = z.object({
   config: z.object({
     mode: z.enum(['whiteboard-dsl', 'textures', 'b-roll', 'hybrid']).default('whiteboard-dsl'),
     blendMode: z.enum(['backdrop', 'cutaway']).optional(),
-    brollPlacement: z.enum(['opening-hook', 'cutaway-beats', 'scene-slots']).optional(),
+    brollPlacement: z.enum(['title-hero', 'opening-hook', 'cutaway-beats', 'scene-slots']).optional(),
     sceneSlots: z.array(z.number().int().min(1).max(50)).optional(),
     theme: z.enum([...THEME_IDS, 'auto']).default('auto'),
     resolution: z.enum(['1080p', '4k']).default('1080p'),

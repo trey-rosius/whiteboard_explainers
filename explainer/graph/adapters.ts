@@ -450,7 +450,7 @@ async function resolvePrompt(
 const defaultVisualBlendMode = (_provider: string, configured?: 'backdrop' | 'cutaway'): 'backdrop' | 'cutaway' =>
   configured ?? 'cutaway';
 
-type BrollPlacement = 'opening-hook' | 'cutaway-beats' | 'scene-slots';
+type BrollPlacement = 'title-hero' | 'opening-hook' | 'cutaway-beats' | 'scene-slots';
 
 function buildBrollCutaways(
   plan: RenderPlan,
@@ -485,7 +485,7 @@ function buildBrollCutaways(
 
   // Group assets by placement so multiple assets in cutaway-beats alternate cleanly across beats
   const beatAssets = cutawayAssets.filter((a) => a.brollPlacement === 'cutaway-beats');
-  const otherAssets = cutawayAssets.filter((a) => a.brollPlacement !== 'cutaway-beats');
+  const otherAssets = cutawayAssets.filter((a) => a.brollPlacement === 'opening-hook' || a.brollPlacement === 'scene-slots');
 
   if (beatAssets.length > 0) {
     // Prefer video assets first for opening hook, then alternate with any secondary image/video asset
@@ -570,7 +570,7 @@ function buildBrollCutaways(
 const visualPassThroughExecutor: NodeExecutor<Extract<StudioNode, { kind: 'visual' }>> = {
   async execute(node, _upstream, ctx) {
     const blendMode = defaultVisualBlendMode(node.provider, node.config.blendMode);
-    const brollPlacement: BrollPlacement = node.config.brollPlacement ?? 'cutaway-beats';
+    const brollPlacement: BrollPlacement = node.config.brollPlacement ?? 'title-hero';
     if (node.config.uploadedAssetKey) {
       const url = await ctx.store.getSignedArtifactUrl(node.config.uploadedAssetKey);
       const name = node.config.uploadedFilename ?? node.config.uploadedAssetKey.split('/').pop() ?? 'visual-asset';
@@ -778,7 +778,7 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
 
     for (const v of visualNodes) {
       const blendMode = defaultVisualBlendMode(v.provider, v.data?.blendMode as 'backdrop' | 'cutaway' | undefined);
-      const brollPlacement = (v.data?.brollPlacement as BrollPlacement | undefined) ?? 'cutaway-beats';
+      const brollPlacement = (v.data?.brollPlacement as BrollPlacement | undefined) ?? 'title-hero';
       const sceneSlots = Array.isArray(v.data?.sceneSlots)
         ? (v.data.sceneSlots as unknown[]).map(Number).filter((n) => Number.isInteger(n) && n >= 1)
         : undefined;
@@ -807,6 +807,13 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
       }
     }
     const cutawayAssets = injectedVisuals.filter((iv) => iv.blendMode === 'cutaway');
+    const titleHeroAssets = cutawayAssets
+      .filter((iv) => iv.brollPlacement === 'title-hero')
+      .sort((a, b) => (a.type === b.type ? 0 : a.type === 'video' ? -1 : 1));
+    const titleMedia = titleHeroAssets[0]
+      ? { src: titleHeroAssets[0].src, type: titleHeroAssets[0].type }
+      : undefined;
+    const overlayCutawayAssets = cutawayAssets.filter((iv) => iv.brollPlacement !== 'title-hero');
 
     const rawSpec = sb?.data?.spec;
     let plan: RenderPlan | null = null;
@@ -827,13 +834,14 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
           return { ...sc, audio: { ...sc.audio, src: await refreshS3Url(ctx.store, sc.audio.src) } };
         }),
       );
-      const brollCutaways = buildBrollCutaways(existingPlan, cutawayAssets);
+      const brollCutaways = buildBrollCutaways(existingPlan, overlayCutawayAssets);
       plan = {
         ...existingPlan,
         scenes,
         ...(node.config.captions !== 'auto' ? { captions: node.config.captions } : {}),
         ...(musicUrl ? { music: { src: musicUrl, volume: musicVolume } } : existingPlan.music ? { music: existingPlan.music } : {}),
         ...(backdropPlate ? { backdrop: backdropPlate } : {}),
+        ...(titleMedia ? { titleMedia } : {}),
         ...(brollCutaways.length > 0 ? { brollCutaways } : {}),
       };
     } else if (rawSpec) {
@@ -861,9 +869,10 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
         scenes,
       });
       const compiled = compile(parsedSpec);
-      const brollCutaways = buildBrollCutaways(compiled.plan, cutawayAssets);
+      const brollCutaways = buildBrollCutaways(compiled.plan, overlayCutawayAssets);
       plan = {
         ...compiled.plan,
+        ...(titleMedia ? { titleMedia } : {}),
         ...(brollCutaways.length > 0 ? { brollCutaways } : {}),
       };
       compileIssues = compiled.issues.map((i) => ({ code: i.code, message: i.message }));

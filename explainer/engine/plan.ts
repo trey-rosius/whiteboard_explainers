@@ -158,7 +158,9 @@ export interface RenderPlan {
   music?: { src: string; volume: number };
   /** Opt-in atmospheric background plate (only when user explicitly chooses backdrop mode). */
   backdrop?: { src: string; type?: 'image' | 'video'; opacity?: number; blur?: number };
-  /** Full-opacity B-roll video/image cutaway windows rendered above boards and below captions/logo. */
+  /** Full-bleed muted video or image rendered strictly behind the Title Card (never interrupts board scenes). */
+  titleMedia?: { src: string; type: 'image' | 'video' };
+  /** Optional explicit full-opacity B-roll cutaway windows rendered above boards and below captions/logo. */
   brollCutaways?: BrollCutaway[];
   /** Story mode: the colour grade applied to every photo and clip. */
   grade?: 'warm' | 'neutral' | 'film';
