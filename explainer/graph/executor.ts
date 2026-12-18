@@ -8,6 +8,7 @@
  * - Live `node-status` progress events + S3 `graph.json` persistence
  */
 import { createDefaultAdapterRegistry, type AdapterRegistry, type NodeExecutionDelegates } from './adapters';
+import type { BrandKitStore } from './brand-kit';
 import { computeNodeCacheKey, getSubgraphFromNode, topologicalLayers } from './dag';
 import type { JobLike, StudioGraph, StudioNode, StudioNodeStatus } from './schema';
 import { nodeOutputKey, type GraphArtifactStore, type NodeOutputRecord } from './store';
@@ -30,6 +31,7 @@ export interface ExecuteGraphOptions {
   targetNodeId?: string;
   force?: boolean;
   store: GraphArtifactStore;
+  brandKitStore?: BrandKitStore;
   registry?: AdapterRegistry;
   job?: JobLike;
   callbackId?: string;
@@ -224,6 +226,7 @@ export async function executeGraph(
             jobId: graph.jobId,
             job: options.job,
             store,
+            brandKitStore: options.brandKitStore,
             cacheKey,
             callbackId: options.callbackId,
             delegates: options.delegates,

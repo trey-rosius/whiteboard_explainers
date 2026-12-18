@@ -401,6 +401,40 @@ function navLink(label: string, url: string, active: boolean, badge = 0) {
     @click=${(e: MouseEvent) => { if (e.metaKey || e.ctrlKey) return; e.preventDefault(); navigate(url); }}>${label}${badge ? html`<span class="ml-1.5 inline-flex items-center justify-center min-w-[1.1rem] h-[1.1rem] px-1 rounded-full bg-amber-400 text-black text-[10px] font-semibold tabular-nums">${badge}</span>` : nothing}</a>`;
 }
 
+/** Open the lazy-loaded Brand Kit Manager modal from anywhere in the main Studio UI. */
+let activeModalOverlay: { unmount: () => void; el: HTMLElement } | null = null;
+function closeActiveOverlay() {
+  if (!activeModalOverlay) return;
+  try { activeModalOverlay.unmount(); } catch {}
+  activeModalOverlay.el.remove();
+  activeModalOverlay = null;
+}
+
+async function openBrandKitManager() {
+  closeActiveOverlay();
+  const el = document.createElement('div');
+  document.body.appendChild(el);
+  const { mountBrandKitManager } = await import('./node-studio/mount');
+  const mounted = mountBrandKitManager(el, { onClose: closeActiveOverlay });
+  activeModalOverlay = { unmount: mounted.unmount, el };
+}
+
+async function openMarketingCampaignModal() {
+  closeActiveOverlay();
+  const el = document.createElement('div');
+  document.body.appendChild(el);
+  const { mountMarketingCampaign } = await import('./node-studio/mount');
+  const mounted = mountMarketingCampaign(el, {
+    onClose: closeActiveOverlay,
+    onOpenBrandKits: () => { void openBrandKitManager(); },
+    onCreated: (jobId) => {
+      closeActiveOverlay();
+      navigate(`${location.pathname}#node-studio/${encodeURIComponent(jobId)}`);
+    },
+  });
+  activeModalOverlay = { unmount: mounted.unmount, el };
+}
+
 function header() {
   const view = currentRoute().view;
   return html`
@@ -415,6 +449,16 @@ function header() {
         <nav class="hidden sm:flex items-center gap-1 ml-4 mr-auto" aria-label="Main">
           ${navLink('Library', location.pathname, view !== 'calendar')}
           ${navLink('Calendar', `${location.pathname}?view=calendar`, view === 'calendar', attentionCount())}
+          <button
+            type="button"
+            class="ml-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gradient-to-r from-[#FF7A18] to-[#FF3D81] text-white hover:brightness-110 transition whitespace-nowrap"
+            @click=${() => { void openMarketingCampaignModal(); }}
+          >✨ New Marketing Video</button>
+          <button
+            type="button"
+            class="px-2.5 py-1.5 rounded-lg text-xs text-zinc-300 border border-zinc-800 hover:border-zinc-600 hover:text-white transition whitespace-nowrap"
+            @click=${() => { void openBrandKitManager(); }}
+          >🎨 Brand Kits</button>
         </nav>
         <div class="hidden lg:flex items-center space-x-4 text-xs font-mono text-zinc-400">
           <div class="flex items-center space-x-1.5"><span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span><span class="text-zinc-300">Lambda durable functions</span></div>

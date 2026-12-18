@@ -150,7 +150,17 @@ export interface RenderPlan {
   theme: ThemeName;
   captions: CaptionStyle;
   brand?: string;
-  brandKit?: { logo: string; mark: string; url: string; line?: string };
+  brandKit?: {
+    id?: string;
+    logo: string;
+    mark: string;
+    url: string;
+    line?: string;
+    ctaHeadline?: string;
+    primaryColor?: string;
+    accentColor?: string;
+    logoText?: string;
+  };
   /** The board keeps the bottom-right corner clear for the narrator's face. */
   presenter?: boolean;
   /** Frames of the closing card after the last scene (included in totalFrames). */

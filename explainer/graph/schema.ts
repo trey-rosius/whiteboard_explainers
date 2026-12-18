@@ -17,6 +17,12 @@ export const StudioNodeStatusSchema = z.enum(NODE_STATUSES);
 export const NODE_KINDS = ['source', 'script', 'storyboard', 'voice', 'visual', 'music', 'render'] as const;
 export type StudioNodeKind = (typeof NODE_KINDS)[number];
 
+export const MARKETING_PRESETS = ['tech-explainer', 'pas-ad', 'product-launch', 'case-study', 'listicle'] as const;
+export type MarketingPreset = (typeof MARKETING_PRESETS)[number];
+
+export const LANGUAGES = ['en', 'fr'] as const;
+export type StudioLanguage = (typeof LANGUAGES)[number];
+
 const NodeIdSchema = z
   .string()
   .regex(/^[a-z][a-z0-9_-]{0,63}$/, 'Node id must start with a lowercase letter and contain only a-z, 0-9, _, -');
@@ -45,6 +51,7 @@ export const SourceNodeSchema = z.object({
   config: z.object({
     topic: z.string().min(1),
     brief: z.string().optional(),
+    landingPageUrl: z.string().url().max(500).optional(),
     level: z.enum(LEVELS).optional(),
     style: z.enum(['proof']).optional(),
     sources: z.array(z.object({
@@ -63,6 +70,8 @@ export const ScriptNodeSchema = z.object({
   config: z.object({
     verbatimScript: z.string().optional(),
     minutes: z.number().min(0.5).max(10).default(2),
+    preset: z.enum(MARKETING_PRESETS).optional(),
+    language: z.enum(LANGUAGES).optional(),
     level: z.enum(LEVELS).optional(),
     pronounce: z.record(z.string()).optional(),
   }).strict(),
@@ -75,6 +84,8 @@ export const StoryboardNodeSchema = z.object({
     format: z.enum(['16:9', '9:16']).default('16:9'),
     theme: z.enum([...THEME_IDS, 'auto']).default('auto'),
     captions: z.enum([...CAPTION_STYLES, 'auto']).default('auto'),
+    preset: z.enum(MARKETING_PRESETS).optional(),
+    language: z.enum(LANGUAGES).optional(),
     style: z.enum(['proof']).optional(),
   }).strict(),
 }).strict();
@@ -134,6 +145,7 @@ export const RenderNodeSchema = z.object({
     fps: z.number().int().min(24).max(60).default(30),
     captions: z.enum([...CAPTION_STYLES, 'auto']).default('auto'),
     codec: z.enum(['h264', 'h265']).default('h264'),
+    brandKitId: z.string().max(64).optional(),
   }).strict(),
 }).strict();
 

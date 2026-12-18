@@ -5,7 +5,8 @@
 import assert from 'node:assert/strict';
 import { createDefaultAdapterRegistry, type NodeExecutor } from '../graph/adapters';
 import { executeGraph, type NodeStatusEvent } from '../graph/executor';
-import { defaultGraphForJob, type StudioGraph } from '../graph/schema';
+import { InMemoryBrandKitStore, DEFAULT_BRAND_KIT_ID } from '../graph/brand-kit';
+import { defaultGraphForJob, StudioGraphSchema, type StudioGraph } from '../graph/schema';
 import { InMemoryGraphArtifactStore } from '../graph/store';
 
 const pass = (msg: string) => console.log(`✔ ${msg}`);
@@ -308,6 +309,130 @@ function buildMockGraph(jobId: string): StudioGraph {
   assert.equal(bdPlan.brollCutaways, undefined, 'opt-in backdrop should not emit cutaway overlays');
 
   pass('Phase 4 Ultra Bridge + full-opacity B-roll cutaways (no global backdrop by default) verified');
+}
+
+// ─── Test 7: Phase 5 — Custom BrandKit flows into RenderPlan while default retains eCA ──
+{
+  const store = new InMemoryGraphArtifactStore();
+  const brandKitStore = new InMemoryBrandKitStore();
+  await brandKitStore.save({
+    id: 'acme-cloud',
+    name: 'Acme Cloud',
+    logoS3Key: 'explainer/brand-kits/acme-cloud/logo.png',
+    logoText: 'ACME',
+    primaryColor: '#6366F1',
+    accentColor: '#22D3EE',
+    defaultTheme: 'chalkboard',
+    defaultCaptions: 'pop',
+    ctaHeadline: 'Cut Cloud Spend by 42%',
+    ctaSubtext: 'Free 14-day audit',
+    ctaUrl: 'acmecloud.io',
+  });
+
+  // 7a: Default job retains built-in educloud-academy (eCA)
+  const defaultGraph = buildMockGraph('ex-brand-default');
+  const defaultRes = await executeGraph(defaultGraph, { mode: 'full', store, brandKitStore });
+  assert.equal(defaultRes.status, 'done');
+  const defPlanArt = defaultRes.outputs.render.artifacts.find((a) => a.name === 'plan.json');
+  const defPlan = JSON.parse(String(store.objects.get(defPlanArt!.key)?.body ?? '{}'));
+  assert.equal(defPlan.brandKit?.id, DEFAULT_BRAND_KIT_ID);
+  assert.equal(defPlan.brandKit?.url, 'educloud.academy');
+
+  // 7b: Custom brandKitId flows logo, colors, and CTA end-card into RenderPlan
+  const customGraph: StudioGraph = {
+    ...buildMockGraph('ex-brand-custom'),
+    nodes: buildMockGraph('ex-brand-custom').nodes.map((n) =>
+      n.kind === 'render' ? { ...n, config: { ...n.config, brandKitId: 'acme-cloud' } } : n,
+    ),
+  };
+  const customRes = await executeGraph(customGraph, { mode: 'full', store, brandKitStore });
+  assert.equal(customRes.status, 'done');
+  const custPlanArt = customRes.outputs.render.artifacts.find((a) => a.name === 'plan.json');
+  const custPlan = JSON.parse(String(store.objects.get(custPlanArt!.key)?.body ?? '{}'));
+  assert.equal(custPlan.brandKit?.id, 'acme-cloud');
+  assert.equal(custPlan.brandKit?.primaryColor, '#6366F1');
+  assert.equal(custPlan.brandKit?.accentColor, '#22D3EE');
+  assert.equal(custPlan.brandKit?.ctaHeadline, 'Cut Cloud Spend by 42%');
+  assert.equal(custPlan.brandKit?.url, 'acmecloud.io');
+  assert.match(custPlan.brandKit?.logo ?? '', /explainer\/brand-kits\/acme-cloud\/logo\.png/);
+  assert.ok(custPlan.endFrames >= 75);
+  pass('Phase 5 BrandKit flows custom logo/colors/CTA into RenderPlan while default jobs retain eCA');
+}
+
+// ─── Test 8: Phase 5 — 3-Branch Hook Variants run 3 Renders while sharing cached Visual & Music ──
+{
+  const store = new InMemoryGraphArtifactStore();
+  const base = buildMockGraph('ex-hooks-ab');
+  // Pre-run base graph so storyboard, visual, and music are already cached in S3
+  const baseRun = await executeGraph(base, { mode: 'full', store });
+  assert.equal(baseRun.status, 'done');
+
+  // Branch 3 Hook Variants (A, B, C) sharing the exact same storyboard, visual & music nodes
+  const branched: StudioGraph = StudioGraphSchema.parse({
+    ...baseRun.graph,
+    nodes: [
+      ...baseRun.graph.nodes,
+      ...(['a', 'b', 'c'] as const).flatMap((k, i) => [
+        {
+          id: `script-hook-${k}`,
+          kind: 'script' as const,
+          label: `Hook ${k.toUpperCase()}`,
+          provider: 'creator',
+          model: 'verbatim',
+          position: { x: 400, y: 400 + i * 220 },
+          status: 'idle' as const,
+          config: { verbatimScript: `Hook ${k.toUpperCase()} intro. Same product body and CTA.`, minutes: 0.75, preset: 'pas-ad' as const, language: 'fr' as const },
+        },
+        {
+          id: `voice-hook-${k}`,
+          kind: 'voice' as const,
+          label: `Voice ${k.toUpperCase()}`,
+          provider: 'mock',
+          model: 'mock-voice',
+          position: { x: 1100, y: 400 + i * 220 },
+          status: 'idle' as const,
+          config: { mode: 'ai' as const },
+        },
+        {
+          id: `render-hook-${k}`,
+          kind: 'render' as const,
+          label: `Render ${k.toUpperCase()}`,
+          provider: 'mock',
+          model: 'dry-run',
+          position: { x: 1500, y: 400 + i * 220 },
+          status: 'idle' as const,
+          config: { format: '9:16' as const, fps: 30, captions: 'subtle' as const, codec: 'h264' as const },
+        },
+      ]),
+    ],
+    edges: [
+      ...baseRun.graph.edges,
+      ...(['a', 'b', 'c'] as const).flatMap((k) => [
+        { id: `e-src-s-${k}`, from: 'source', to: `script-hook-${k}` },
+        { id: `e-s-v-${k}`, from: `script-hook-${k}`, to: `voice-hook-${k}` },
+        { id: `e-v-r-${k}`, from: `voice-hook-${k}`, to: `render-hook-${k}` },
+        { id: `e-sb-r-${k}`, from: 'storyboard', to: `render-hook-${k}` },
+        { id: `e-vis-r-${k}`, from: 'visual', to: `render-hook-${k}` },
+        { id: `e-mus-r-${k}`, from: 'music', to: `render-hook-${k}` },
+      ]),
+    ],
+  });
+
+  const abRun = await executeGraph(branched, { mode: 'full', store });
+  assert.equal(abRun.status, 'done');
+  // Shared visual, music, storyboard, source, original voice & render ALL hit cache!
+  assert.ok(abRun.cachedNodeIds.includes('visual'), 'shared visual node must hit cache (0 duplicate runs)');
+  assert.ok(abRun.cachedNodeIds.includes('music'), 'shared music node must hit cache (0 duplicate runs)');
+  assert.ok(!abRun.executedNodeIds.includes('visual'), 'visual must not re-execute for hook variants');
+  assert.ok(!abRun.executedNodeIds.includes('music'), 'music must not re-execute for hook variants');
+  // All 3 branched renders executed cleanly
+  assert.ok(abRun.executedNodeIds.includes('render-hook-a'));
+  assert.ok(abRun.executedNodeIds.includes('render-hook-b'));
+  assert.ok(abRun.executedNodeIds.includes('render-hook-c'));
+  // Bilingual FR + PAS preset validated & flowed through script output
+  assert.equal(abRun.outputs['script-hook-a'].data.preset, 'pas-ad');
+  assert.equal(abRun.outputs['script-hook-a'].data.language, 'fr');
+  pass('Phase 5 3-branch Hook Variants + FR/marketing presets executed 3 Renders with 0 duplicate visual/music runs');
 }
 
 console.log('studio-graph-executor: ok');

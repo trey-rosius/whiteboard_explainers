@@ -8,7 +8,8 @@ import { compile } from '../engine/compile';
 import { parseNarration } from '../engine/narration';
 import type { BrollCutaway, RenderPlan } from '../engine/plan';
 import { sceneName, VideoSpec } from '../engine/schema';
-import type { JobLike, StudioNode, StudioNodeKind } from './schema';
+import type { JobLike, MarketingPreset, StudioLanguage, StudioNode, StudioNodeKind } from './schema';
+import { brandKitToPlanBrandKit, DEFAULT_BRAND_KIT, DEFAULT_BRAND_KIT_ID, type BrandKitStore } from './brand-kit';
 import type { GraphArtifactStore, NodeArtifactRef, NodeOutputRecord } from './store';
 
 export interface NodeExecutionDelegates {
@@ -50,6 +51,7 @@ export interface NodeExecutionContext {
   jobId: string;
   job?: JobLike;
   store: GraphArtifactStore;
+  brandKitStore?: BrandKitStore;
   cacheKey: string;
   /** Durable callback ID when running inside a Lambda Durable Function waitForCallback. */
   callbackId?: string;
@@ -144,18 +146,141 @@ function buildMockVideoSpec(
   });
 }
 
+export const MARKETING_PRESET_GUIDES: Record<MarketingPreset, { label: string; durationSec: string; structure: string }> = {
+  'tech-explainer': {
+    label: 'Tech Explainer',
+    durationSec: '60-120s',
+    structure: 'Clear architectural walkthrough with concrete mechanics and production takeaways.',
+  },
+  'pas-ad': {
+    label: 'PAS Ad (Problem-Agitate-Solve)',
+    durationSec: '30-45s',
+    structure: '0-3s scroll-stopping Hook -> Problem -> Agitate the cost of inaction -> Product Solution -> Direct CTA.',
+  },
+  'product-launch': {
+    label: 'Product Launch',
+    durationSec: '45-60s',
+    structure: 'Before vs. After transformation -> 3 Concrete Benefits -> Offer/Pricing highlight -> Direct CTA.',
+  },
+  'case-study': {
+    label: 'Case Study',
+    durationSec: '30-45s',
+    structure: 'Big Metric Hook -> The Bottleneck -> How the product solved it -> Direct CTA.',
+  },
+  listicle: {
+    label: 'Listicle (Top 3)',
+    durationSec: '45s',
+    structure: 'Scroll-stopping Hook -> Top 3 Mistakes or Tips (fast-paced, 1 beat each) -> Summary CTA.',
+  },
+};
+
+export function buildMarketingScriptPrompt(args: {
+  preset: MarketingPreset;
+  language: StudioLanguage;
+  topic: string;
+  brief?: string;
+  pageText?: string;
+  minutes: number;
+}): string {
+  const guide = MARKETING_PRESET_GUIDES[args.preset];
+  const langRule =
+    args.language === 'fr'
+      ? 'Write the ENTIRE spoken script in natural, idiomatic French (français courant, percutant pour la vidéo sociale). Never mix English filler.'
+      : 'Write the ENTIRE spoken script in crisp, spoken English.';
+  const targetWords = args.preset === 'tech-explainer' ? Math.round(args.minutes * 145) : 95;
+  return [
+    `You are a senior direct-response video scriptwriter.`,
+    `Format preset: ${guide.label} (${guide.durationSec}).`,
+    `Required structure: ${guide.structure}`,
+    langRule,
+    `Target length: ~${targetWords} spoken words. Short punchy sentences. Zero markdown, zero stage directions, zero URLs spoken aloud.`,
+    `Topic / Product: ${args.topic}`,
+    args.brief ? `Offer / Brief: ${args.brief}` : '',
+    args.pageText ? `Extracted Landing Page Copy:\n${args.pageText.slice(0, 2400)}` : '',
+    `Return ONLY the verbatim spoken narration text.`,
+  ]
+    .filter(Boolean)
+    .join('\n\n');
+}
+
+function isBlockedHostname(host: string): boolean {
+  const h = host.toLowerCase();
+  if (h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (/^(127\.|10\.|192\.168\.|169\.254\.|0\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return true;
+  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80')) return true;
+  return false;
+}
+
+export async function fetchSafeLandingPage(rawUrl: string): Promise<{ title?: string; text: string } | null> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+  if (isBlockedHostname(parsed.hostname)) return null;
+
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 7500);
+    const res = await fetch(parsed.toString(), {
+      signal: controller.signal,
+      headers: { 'user-agent': 'DurableStudioBot/1.0 (+https://studio.educloud.academy)' },
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const html = (await res.text()).slice(0, 250_000);
+    const titleMatch = html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const title = titleMatch ? titleMatch[1].replace(/\s+/g, ' ').trim().slice(0, 140) : undefined;
+    const text = html
+      .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<noscript[\s\S]*?<\/noscript>/gi, ' ')
+      .replace(/<[^>]+>/g, ' ')
+      .replace(/&nbsp;/gi, ' ')
+      .replace(/&amp;/gi, '&')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 3200);
+    return text ? { title, text } : null;
+  } catch {
+    return null;
+  }
+}
+
 // ─── Built-in Adapters ──────────────────────────────────────────────────────────
 
 const sourceExecutor: NodeExecutor<Extract<StudioNode, { kind: 'source' }>> = {
   async execute(node, _upstream, ctx) {
     const topic = node.config.topic || ctx.job?.topic || 'Untitled';
-    const brief = node.config.brief ?? ctx.job?.brief;
+    let brief = node.config.brief ?? ctx.job?.brief;
     const script = ctx.job?.script;
-    const sources = node.config.sources ?? ctx.job?.sources ?? [];
+    const sources = [...(node.config.sources ?? ctx.job?.sources ?? [])];
+    let landingPageText: string | undefined;
+
+    if (node.config.landingPageUrl) {
+      const extracted = await fetchSafeLandingPage(node.config.landingPageUrl);
+      if (extracted) {
+        landingPageText = extracted.text;
+        if (!brief) brief = extracted.text.slice(0, 400);
+        if (!sources.some((s) => s.url === node.config.landingPageUrl)) {
+          sources.push({
+            url: node.config.landingPageUrl,
+            label: extracted.title || new URL(node.config.landingPageUrl).hostname,
+          });
+        }
+      }
+    }
+
     return {
       data: {
         topic,
         brief,
+        landingPageUrl: node.config.landingPageUrl,
+        landingPageText,
         script,
         level: node.config.level ?? ctx.job?.level ?? 'beginner',
         style: node.config.style ?? ctx.job?.style,
@@ -168,9 +293,11 @@ const sourceExecutor: NodeExecutor<Extract<StudioNode, { kind: 'source' }>> = {
 
 const scriptExecutor: NodeExecutor<Extract<StudioNode, { kind: 'script' }>> = {
   async execute(node, upstream, ctx) {
+    const preset: MarketingPreset = node.config.preset ?? 'tech-explainer';
+    const language: StudioLanguage = node.config.language ?? 'en';
     if (node.provider === 'bedrock' && ctx.delegates?.runScript) {
       const data = await ctx.delegates.runScript({ node, upstream, job: ctx.job });
-      return { data };
+      return { data: { preset, language, ...data } };
     }
     const src = findUpstreamByKind(upstream, 'source');
     const verbatim =
@@ -178,12 +305,19 @@ const scriptExecutor: NodeExecutor<Extract<StudioNode, { kind: 'script' }>> = {
       (typeof src?.data?.script === 'string' ? src.data.script : undefined) ??
       ctx.job?.script;
     const topic = String(src?.data?.topic ?? ctx.job?.topic ?? 'Architecture walkthrough');
-    const scriptText = verbatim?.trim() || `${topic}. Here is how the core components fit together in production.`;
+    const brief = typeof src?.data?.brief === 'string' ? src.data.brief : '';
+    const fallbackText =
+      language === 'fr'
+        ? `${topic}. ${brief || 'Découvrez comment cette solution élimine vos blocages et accélère vos résultats dès aujourd’hui.'}`
+        : `${topic}. ${brief || 'Here is how the core components fit together in production.'}`;
+    const scriptText = verbatim?.trim() || fallbackText;
     const words = scriptText.split(/\s+/).filter(Boolean).length;
     return {
       data: {
         script: scriptText,
         verbatim: Boolean(verbatim),
+        preset,
+        language,
         words,
         estSeconds: Math.round(words / 2.6),
         minutes: node.config.minutes,
@@ -878,6 +1012,27 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
       compileIssues = compiled.issues.map((i) => ({ code: i.code, message: i.message }));
     }
 
+    // Apply Brand Kit (defaults to built-in `educloud-academy` / eCA so existing jobs remain 100% unchanged)
+    const requestedBrandKitId = node.config.brandKitId || DEFAULT_BRAND_KIT_ID;
+    let appliedBrandKitId = requestedBrandKitId;
+    if (plan) {
+      if (ctx.brandKitStore) {
+        const resolved = (await ctx.brandKitStore.get(requestedBrandKitId)) ?? { ...DEFAULT_BRAND_KIT, builtIn: true };
+        appliedBrandKitId = resolved.id;
+        const nextBrandKit = brandKitToPlanBrandKit(resolved, resolved.logoUrl);
+        const endFrames = plan.endFrames ?? 75;
+        const addedEnd = plan.endFrames ? 0 : endFrames;
+        plan = {
+          ...plan,
+          brandKit: nextBrandKit,
+          endFrames,
+          totalFrames: plan.totalFrames + addedEnd,
+        };
+      } else if (!plan.brandKit && requestedBrandKitId === DEFAULT_BRAND_KIT_ID) {
+        plan = { ...plan, brandKit: brandKitToPlanBrandKit(DEFAULT_BRAND_KIT) };
+      }
+    }
+
     if (node.provider === 'remotion-lambda' && plan && ctx.delegates?.runRemotionRender) {
       const res = await ctx.delegates.runRemotionRender({
         node,
@@ -910,6 +1065,7 @@ const renderExecutor: NodeExecutor<Extract<StudioNode, { kind: 'render' }>> = {
         fps: node.config.fps,
         captions: node.config.captions,
         codec: node.config.codec,
+        brandKitId: appliedBrandKitId,
         totalFrames: plan?.totalFrames ?? 0,
         sceneCount: plan?.scenes.length ?? 0,
         compileIssues,

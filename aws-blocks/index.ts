@@ -28,15 +28,17 @@ import { validate } from '../explainer/engine/validate';
 import { parseNarration } from '../explainer/engine/narration';
 import { GRADES } from '../explainer/engine/schema';
 import { getRenderProgress, renderMediaOnLambda, type AwsRegion } from '@remotion/lambda-client';
-import { defaultGraphForJob, StudioGraphSchema, type StudioGraph } from '../explainer/graph/schema';
+import { defaultGraphForJob, LANGUAGES, MARKETING_PRESETS, StudioGraphSchema, type MarketingPreset, type StudioGraph, type StudioLanguage } from '../explainer/graph/schema';
 import { computeNodeCacheKey, getSubgraphFromNode, topologicalLayers } from '../explainer/graph/dag';
 import { nodeArtifactPrefix, S3GraphArtifactStore } from '../explainer/graph/store';
 import { executeGraph, type ExecuteGraphMode } from '../explainer/graph/executor';
+import { buildMarketingScriptPrompt } from '../explainer/graph/adapters';
+import { BrandKitSchema, brandLogoPrefix, DEFAULT_BRAND_KIT_ID, S3BrandKitStore } from '../explainer/graph/brand-kit';
 
 const cleanTheme = (v: unknown): ThemeChoice => (isThemeName(v) ? v : 'auto');
 const cleanCaptions = (v: unknown): CaptionChoice => (isCaptionStyle(v) ? v : 'auto');
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { BedrockRuntimeClient } from '@aws-sdk/client-bedrock-runtime';
+import { BedrockRuntimeClient, InvokeModelCommand } from '@aws-sdk/client-bedrock-runtime';
 import { writePostCaptions } from '../explainer/pipeline/publish-captions';
 import { askStoryQuestions, MAX_QUESTIONS } from '../explainer/pipeline/story-questions';
 import { extractTellBrief, readTranscript, TELL_LANGUAGES, type TellBrief } from '../explainer/pipeline/story-tell';
@@ -1714,6 +1716,31 @@ function graphStore() {
   return new S3GraphArtifactStore(s3Client, explainerResources().bucket);
 }
 
+function brandKitStore() {
+  return new S3BrandKitStore(s3Client, explainerResources().bucket);
+}
+
+async function invokeSonnetText(prompt: string, maxTokens = 900): Promise<string | null> {
+  try {
+    const res = await bedrockClient.send(new InvokeModelCommand({
+      modelId: 'us.anthropic.claude-sonnet-4-6',
+      contentType: 'application/json',
+      accept: 'application/json',
+      body: JSON.stringify({
+        anthropic_version: 'bedrock-2023-05-31',
+        max_tokens: maxTokens,
+        temperature: 0.6,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+    }));
+    const parsed = JSON.parse(Buffer.from(res.body).toString('utf8'));
+    const text = parsed?.content?.[0]?.text;
+    return typeof text === 'string' && text.trim() ? text.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Load Remotion Lambda coordinates from SSM (/video-explainer/remotion-*). */
 async function loadRemotionConfig() {
   const res = await ssmClient.send(new GetParametersCommand({
@@ -1749,8 +1776,29 @@ export const studioGraphRunner = new AsyncJob(scope, 'studio-graph-runner', {
       targetNodeId: payload.targetNodeId,
       force: payload.force,
       store,
+      brandKitStore: brandKitStore(),
       job,
       delegates: {
+        runScript: async ({ node, upstream }) => {
+          const src = Object.values(upstream).find((u) => u.kind === 'source');
+          const topic = String(src?.data?.topic ?? job.topic ?? 'Product Explainer');
+          const brief = typeof src?.data?.brief === 'string' ? src.data.brief : job.brief;
+          const pageText = typeof src?.data?.landingPageText === 'string' ? src.data.landingPageText : undefined;
+          const preset: MarketingPreset = node.config.preset ?? 'tech-explainer';
+          const language: StudioLanguage = node.config.language ?? 'en';
+          const verbatim = node.config.verbatimScript?.trim();
+          if (verbatim) {
+            const words = verbatim.split(/\s+/).filter(Boolean).length;
+            return { script: verbatim, verbatim: true, preset, language, words, estSeconds: Math.round(words / 2.6), minutes: node.config.minutes, pronounce: node.config.pronounce ?? {} };
+          }
+          const prompt = buildMarketingScriptPrompt({ preset, language, topic, brief, pageText, minutes: node.config.minutes });
+          const generated = await invokeSonnetText(prompt, 1000);
+          const scriptText = generated || (language === 'fr'
+            ? `${topic}. ${brief || 'Découvrez comment transformer votre workflow dès aujourd’hui.'}`
+            : `${topic}. ${brief || 'Here is how the core system works in production.'}`);
+          const words = scriptText.split(/\s+/).filter(Boolean).length;
+          return { script: scriptText, verbatim: false, preset, language, words, estSeconds: Math.round(words / 2.6), minutes: node.config.minutes, pronounce: node.config.pronounce ?? {} };
+        },
         runRemotionRender: async ({ node, plan, cacheKey }) => {
           const { functionName, serveUrl, maxLambdas } = await loadRemotionConfig();
           const width = Math.max(1, Math.min(150, maxLambdas));
@@ -2124,5 +2172,301 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
     }).catch(() => {});
 
     return { ok: true as const, graph: nextGraph, node: finalNode, previewUrl, outputKey };
+  },
+
+  // ─── Brand Kit CRUD & Logo Upload ────────────────────────────────────────────────────
+
+  async listBrandKits() {
+    await whoAmI(context);
+    return { kits: await brandKitStore().list() };
+  },
+
+  async saveBrandKit(input: { kit: unknown }) {
+    await whoAmI(context);
+    const parsed = BrandKitSchema.safeParse(input?.kit);
+    if (!parsed.success) {
+      throw userError(`Invalid brand kit: ${parsed.error.issues[0]?.message ?? 'schema mismatch'}`, 400);
+    }
+    const saved = await brandKitStore().save(parsed.data);
+    return { ok: true as const, kit: saved };
+  },
+
+  async deleteBrandKit(input: { id: string }) {
+    await whoAmI(context);
+    const id = String(input?.id ?? '').trim();
+    if (!id || id === DEFAULT_BRAND_KIT_ID) {
+      throw userError('The built-in educloud-academy brand kit cannot be deleted.', 400);
+    }
+    await brandKitStore().delete(id);
+    return { ok: true as const };
+  },
+
+  async createBrandLogoUploadUrl(input: { kitId: string; filename: string; contentType: string }) {
+    await whoAmI(context);
+    const kitId = String(input?.kitId ?? '').toLowerCase().replace(/[^a-z0-9-]/g, '-').slice(0, 48);
+    if (!kitId) throw userError('Brand kit id is required.', 400);
+    const contentType = String(input?.contentType ?? '').split(';')[0].trim().toLowerCase();
+    const allowed: Record<string, string> = {
+      'image/png': 'png',
+      'image/jpeg': 'jpg',
+      'image/webp': 'webp',
+      'image/svg+xml': 'svg',
+    };
+    const ext = allowed[contentType];
+    if (!ext) throw userError('Logo must be PNG, JPEG, WebP, or SVG.', 400);
+    const s3Key = `${brandLogoPrefix(kitId)}/logo-${Date.now().toString(36)}.${ext}`;
+    const { bucket } = explainerResources();
+    const uploadUrl = await getSignedUrl(
+      s3Client,
+      new PutObjectCommand({ Bucket: bucket, Key: s3Key, ContentType: contentType }),
+      { expiresIn: 900 },
+    );
+    return { uploadUrl, s3Key, contentType };
+  },
+
+  // ─── One-Click "Generate 3 Hook Variants" A/B Branching ─────────────────────────────
+
+  async generateHookVariants(input: { jobId: string; scriptNodeId: string }) {
+    const job = await myJob(input?.jobId, await whoAmI(context));
+    if (!job) throw userError('This video does not exist.', 404);
+    const store = graphStore();
+    const { graph } = await loadOrCreateGraph(job);
+    const scriptNodeId = String(input?.scriptNodeId ?? 'script');
+    const baseScriptNode = graph.nodes.find((n) => n.id === scriptNodeId && n.kind === 'script') as
+      | Extract<StudioGraph['nodes'][number], { kind: 'script' }>
+      | undefined;
+    if (!baseScriptNode) throw userError(`Unknown script node "${scriptNodeId}" in graph.`, 400);
+
+    const sourceNode = graph.nodes.find((n) => n.kind === 'source');
+    const storyboardNode = graph.nodes.find((n) => n.kind === 'storyboard');
+    const voiceTemplate = graph.nodes.find((n) => n.kind === 'voice') as
+      | Extract<StudioGraph['nodes'][number], { kind: 'voice' }>
+      | undefined;
+    const renderTemplate = graph.nodes.find((n) => n.kind === 'render') as
+      | Extract<StudioGraph['nodes'][number], { kind: 'render' }>
+      | undefined;
+    const sharedVisualNodes = graph.nodes.filter((n) => n.kind === 'visual');
+    const sharedMusicNodes = graph.nodes.filter((n) => n.kind === 'music');
+
+    const baseScript =
+      baseScriptNode.config.verbatimScript?.trim() ||
+      job.script?.trim() ||
+      `${job.topic}. ${job.brief ?? ''}`.trim();
+    const language: StudioLanguage = baseScriptNode.config.language ?? 'en';
+
+    // Split opening sentence (0-5s hook) from the body/CTA so only the hook is rewritten
+    const sentenceMatch = baseScript.match(/^([^.!?]+[.!?])\s*([\s\S]*)$/);
+    const originalHook = sentenceMatch ? sentenceMatch[1].trim() : baseScript.slice(0, 120);
+    const bodyRest = sentenceMatch ? sentenceMatch[2].trim() : '';
+
+    const prompt = [
+      `Rewrite ONLY the opening 0-5 second hook (1 short punchy sentence, max 18 words) into 3 distinct direct-response angles.`,
+      language === 'fr' ? `Language: French (français naturel et percutant).` : `Language: English.`,
+      `Topic: ${job.topic}`,
+      `Original Hook: ${originalHook}`,
+      `Body context: ${bodyRest.slice(0, 300)}`,
+      `Return strict JSON only: {"painPoint":"...","boldStat":"...","contrarian":"..."}`,
+    ].join('\n');
+
+    let hooks = {
+      painPoint: language === 'fr'
+        ? `Vous perdez encore des heures à cause de ${job.topic.slice(0, 42)} ?`
+        : `Still wasting hours struggling with ${job.topic.slice(0, 42)}?`,
+      boldStat: language === 'fr'
+        ? `La majorité des équipes ratent 80 % du potentiel sur ${job.topic.slice(0, 38)}.`
+        : `Most teams miss 80% of the upside on ${job.topic.slice(0, 42)}.`,
+      contrarian: language === 'fr'
+        ? `Oubliez tout ce qu’on vous a dit sur ${job.topic.slice(0, 42)}.`
+        : `Forget the standard advice everyone repeats about ${job.topic.slice(0, 40)}.`,
+    };
+
+    const raw = await invokeSonnetText(prompt, 400);
+    if (raw) {
+      const jsonMatch = raw.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        try {
+          const parsed = JSON.parse(jsonMatch[0]);
+          if (typeof parsed.painPoint === 'string' && parsed.painPoint.trim()) hooks.painPoint = parsed.painPoint.trim();
+          if (typeof parsed.boldStat === 'string' && parsed.boldStat.trim()) hooks.boldStat = parsed.boldStat.trim();
+          if (typeof parsed.contrarian === 'string' && parsed.contrarian.trim()) hooks.contrarian = parsed.contrarian.trim();
+        } catch {
+          // keep deterministic fallback hooks
+        }
+      }
+    }
+
+    const variantDefs = [
+      { key: 'a', label: 'Hook A: Pain Point', hook: hooks.painPoint, yOffset: -260 },
+      { key: 'b', label: 'Hook B: Bold Stat', hook: hooks.boldStat, yOffset: 0 },
+      { key: 'c', label: 'Hook C: Contrarian', hook: hooks.contrarian, yOffset: 260 },
+    ] as const;
+
+    const existingIds = new Set(graph.nodes.map((n) => n.id));
+    const uniqueId = (base: string) => {
+      if (!existingIds.has(base)) {
+        existingIds.add(base);
+        return base;
+      }
+      let n = 2;
+      while (existingIds.has(`${base}-${n}`)) n++;
+      const id = `${base}-${n}`;
+      existingIds.add(id);
+      return id;
+    };
+
+    const newNodes: StudioGraph['nodes'] = [...graph.nodes];
+    const newEdges: StudioGraph['edges'] = [...graph.edges];
+    const variantIds: Array<{ label: string; scriptId: string; voiceId: string; renderId: string }> = [];
+    const now = new Date().toISOString();
+
+    for (const v of variantDefs) {
+      const sId = uniqueId(`script-hook-${v.key}`);
+      const vId = uniqueId(`voice-hook-${v.key}`);
+      const rId = uniqueId(`render-hook-${v.key}`);
+      const combinedScript = bodyRest ? `${v.hook} ${bodyRest}` : v.hook;
+
+      newNodes.push({
+        id: sId,
+        kind: 'script',
+        label: v.label,
+        provider: 'creator',
+        model: 'verbatim',
+        position: { x: baseScriptNode.position.x, y: baseScriptNode.position.y + v.yOffset + 320 },
+        status: 'idle',
+        updatedAt: now,
+        config: {
+          ...baseScriptNode.config,
+          verbatimScript: combinedScript,
+        },
+      });
+
+      newNodes.push({
+        id: vId,
+        kind: 'voice',
+        label: `Voice (${v.key.toUpperCase()})`,
+        provider: voiceTemplate?.provider ?? 'elevenlabs',
+        model: voiceTemplate?.model ?? 'eleven_v3',
+        position: { x: (voiceTemplate?.position.x ?? 1400), y: (voiceTemplate?.position.y ?? 100) + v.yOffset + 320 },
+        status: 'idle',
+        updatedAt: now,
+        config: voiceTemplate ? { ...voiceTemplate.config } : { mode: 'ai' },
+      });
+
+      newNodes.push({
+        id: rId,
+        kind: 'render',
+        label: `Render (${v.key.toUpperCase()})`,
+        provider: renderTemplate?.provider ?? 'remotion-lambda',
+        model: renderTemplate?.model ?? 'remotion-4.0',
+        position: { x: (renderTemplate?.position.x ?? 1860), y: (renderTemplate?.position.y ?? 300) + v.yOffset + 320 },
+        status: 'idle',
+        updatedAt: now,
+        config: renderTemplate ? { ...renderTemplate.config } : { format: job.format, fps: 30, captions: 'auto', codec: 'h264' },
+      });
+
+      if (sourceNode) {
+        newEdges.push({ id: `e-${sourceNode.id}-${sId}`, from: sourceNode.id, to: sId, sourceHandle: 'context', targetHandle: 'context' });
+      }
+      newEdges.push({ id: `e-${sId}-${vId}`, from: sId, to: vId, sourceHandle: 'script', targetHandle: 'spec' });
+      newEdges.push({ id: `e-${vId}-${rId}`, from: vId, to: rId, sourceHandle: 'audio', targetHandle: 'audio' });
+      if (storyboardNode) {
+        newEdges.push({ id: `e-${storyboardNode.id}-${rId}`, from: storyboardNode.id, to: rId, sourceHandle: 'spec', targetHandle: 'spec' });
+      }
+      // Share the exact same upstream Visual (B-roll) & Music nodes so they stay 100% cached!
+      for (const vis of sharedVisualNodes) {
+        newEdges.push({ id: `e-${vis.id}-${rId}`, from: vis.id, to: rId, sourceHandle: 'visual', targetHandle: 'visual' });
+      }
+      for (const mus of sharedMusicNodes) {
+        newEdges.push({ id: `e-${mus.id}-${rId}`, from: mus.id, to: rId, sourceHandle: 'music', targetHandle: 'music' });
+      }
+
+      variantIds.push({ label: v.label, scriptId: sId, voiceId: vId, renderId: rId });
+    }
+
+    const nextGraph = StudioGraphSchema.parse({
+      ...graph,
+      nodes: newNodes,
+      edges: newEdges,
+      updatedAt: now,
+    });
+    topologicalLayers(nextGraph);
+    await store.writeGraph(job.jobId, nextGraph);
+    return { ok: true as const, graph: nextGraph, variantIds };
+  },
+
+  // ─── Quick Create Marketing Campaign ────────────────────────────────────────────────
+
+  async createMarketingCampaign(input: {
+    topic: string;
+    brief?: string;
+    landingPageUrl?: string;
+    preset?: MarketingPreset;
+    language?: StudioLanguage;
+    format?: '9:16' | '16:9';
+    brandKitId?: string;
+    autoRender?: boolean;
+  }) {
+    const me = await whoAmI(context);
+    const topic = String(input?.topic ?? '').trim();
+    if (!topic) throw userError('Product or campaign title is required.', 400);
+    const preset: MarketingPreset = MARKETING_PRESETS.includes(input?.preset as MarketingPreset)
+      ? (input!.preset as MarketingPreset)
+      : 'pas-ad';
+    const language: StudioLanguage = LANGUAGES.includes(input?.language as StudioLanguage)
+      ? (input!.language as StudioLanguage)
+      : 'en';
+    const format: '9:16' | '16:9' = input?.format === '16:9' ? '16:9' : '9:16';
+    const brandKitId = String(input?.brandKitId || DEFAULT_BRAND_KIT_ID);
+    const landingPageUrl = input?.landingPageUrl?.trim() || undefined;
+
+    const kit = (await brandKitStore().get(brandKitId)) ?? undefined;
+    const jobId = `ex-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const now = new Date().toISOString();
+
+    const job: ExplainerJob = {
+      jobId,
+      owner: me,
+      topic,
+      brief: input?.brief?.trim() || undefined,
+      minutes: preset === 'tech-explainer' ? 1.5 : 0.75,
+      format,
+      theme: kit?.defaultTheme ?? 'auto',
+      captions: kit?.defaultCaptions ?? 'auto',
+      level: 'beginner',
+      voiceId: kit?.defaultVoiceId,
+      batchId: 'marketing-campaign',
+      state: 'queued',
+      createdAt: now,
+      createdDay: now.slice(0, 10),
+    };
+    await explainerJobsTable.put(job);
+
+    const baseGraph = defaultGraphForJob(job);
+    const marketingGraph = StudioGraphSchema.parse({
+      ...baseGraph,
+      nodes: baseGraph.nodes.map((n) => {
+        if (n.kind === 'source') {
+          return { ...n, config: { ...n.config, ...(landingPageUrl ? { landingPageUrl } : {}) } };
+        }
+        if (n.kind === 'script') {
+          return { ...n, provider: 'bedrock', model: 'us.anthropic.claude-sonnet-4-6', config: { ...n.config, preset, language } };
+        }
+        if (n.kind === 'storyboard') {
+          return { ...n, config: { ...n.config, preset, language, format } };
+        }
+        if (n.kind === 'render') {
+          return { ...n, config: { ...n.config, format, brandKitId } };
+        }
+        return n;
+      }),
+    });
+
+    await graphStore().writeGraph(jobId, marketingGraph);
+
+    if (input?.autoRender) {
+      await studioGraphRunner.submit({ jobId, mode: 'full', force: false });
+    }
+
+    return { ok: true as const, jobId, graph: marketingGraph };
   },
 }));

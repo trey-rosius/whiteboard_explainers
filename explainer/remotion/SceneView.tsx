@@ -49,7 +49,30 @@ export const SceneView: React.FC<{ plan: RenderPlan; scene: PlanScene; frame: nu
         <SceneLayer plan={plan} scene={scene} frame={frame} theme={theme} />
       </AbsoluteFill>
       <BrollCutawayOverlay plan={plan} globalFrame={globalFrame ?? frame} />
-      {plan.brandKit ? <Img src={staticFile(plan.brandKit.mark)} style={{ position: 'absolute', ...(plan.format === '9:16' ? { left: 46, top: 58 } : { right: 48, top: 40 }), width: plan.format === '9:16' ? 132 : 118, opacity: 0.96 }} /> : null}
+      {plan.brandKit?.mark ? (
+        <Img
+          src={/^https?:\/\//.test(plan.brandKit.mark) ? plan.brandKit.mark : staticFile(plan.brandKit.mark)}
+          style={{ position: 'absolute', ...(plan.format === '9:16' ? { left: 46, top: 58 } : { right: 48, top: 40 }), width: plan.format === '9:16' ? 132 : 118, maxHeight: 72, objectFit: 'contain', opacity: 0.96 }}
+        />
+      ) : plan.brandKit?.logoText ? (
+        <div
+          style={{
+            position: 'absolute',
+            ...(plan.format === '9:16' ? { left: 46, top: 58 } : { right: 48, top: 40 }),
+            padding: '8px 18px',
+            borderRadius: 12,
+            background: 'rgba(11,11,16,0.72)',
+            border: `2px solid ${plan.brandKit.accentColor || '#FB923C'}`,
+            fontFamily: fonts.mono,
+            fontWeight: 800,
+            fontSize: 22,
+            letterSpacing: '0.06em',
+            color: '#FFFFFF',
+          }}
+        >
+          {plan.brandKit.logoText}
+        </div>
+      ) : null}
       {plan.brand ? (
         <div style={{ position: 'absolute', right: 44, top: 36, fontFamily: fonts.mono, fontWeight: 700, fontSize: 20, letterSpacing: '0.12em', color: theme.inkFaint }}>{plan.brand}</div>
       ) : null}

@@ -34,6 +34,8 @@ import { ExecutionBar, type TelemetryEntry } from './ExecutionBar';
 import { GlowingEdge, type GlowingEdgeData } from './GlowingEdge';
 import { autoLayoutGraph, hasNodeOverlap } from './layout';
 import { NodeInspector, type VoiceOption } from './NodeInspector';
+import { BrandKitModal } from './BrandKitModal';
+import type { ResolvedBrandKit } from '../../explainer/graph/brand-kit';
 import { NodePalette, PALETTE_DRAG_MIME, QuickAddModal } from './NodePalette';
 import { StudioNodeCard, type NodePreviewMedia, type StudioNodeCardData } from './StudioNodeCard';
 
@@ -85,6 +87,8 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
   const [rfNodes, setRfNodes] = useState<Node<StudioNodeCardData>[]>([]);
   const [previews, setPreviews] = useState<Record<string, NodePreviewMedia>>({});
   const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [brandKits, setBrandKits] = useState<ResolvedBrandKit[]>([]);
+  const [brandKitsOpen, setBrandKitsOpen] = useState(false);
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedEdgeIds, setSelectedEdgeIds] = useState<Set<string>>(new Set());
   const [paletteOpen, setPaletteOpen] = useState(false);
@@ -652,6 +656,43 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
     [flash],
   );
 
+  useEffect(() => {
+    if (demo) return;
+    (studioGraph as any)
+      .listBrandKits?.()
+      .then((res: any) => {
+        if (Array.isArray(res?.kits)) setBrandKits(res.kits);
+      })
+      .catch(() => {});
+  }, [demo]);
+
+  const handleGenerateHookVariants = useCallback(
+    async (scriptNodeId: string) => {
+      if (demo) {
+        flash('Demo mode: 3 Hook Variants require a live job.');
+        return;
+      }
+      setBusy('hooks');
+      setError('');
+      try {
+        const res = await (studioGraph as any).generateHookVariants({ jobId, scriptNodeId });
+        if (res?.graph) {
+          const laidOut = autoLayoutGraph(res.graph as StudioGraph);
+          setGraph(laidOut);
+          await studioGraph.saveGraph({ jobId, graph: laidOut }).catch(() => {});
+          setDirty(false);
+          setTimeout(() => fitView({ padding: 0.16, duration: 300 }), 80);
+          flash('⚡ Generated 3 Hook Variants sharing cached Visual & Music nodes!');
+        }
+      } catch (e: any) {
+        setError(e?.message ?? 'Failed to generate hook variants');
+      } finally {
+        setBusy('');
+      }
+    },
+    [demo, jobId, fitView, flash],
+  );
+
   const handleOpenRecorder = useCallback(() => {
     if (onOpenRecorder) onOpenRecorder(jobId);
     else onClose();
@@ -897,6 +938,9 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button type="button" className={btnCls} onClick={() => setBrandKitsOpen(true)} disabled={!!busy}>
+            🎨 Brand Kits
+          </button>
           <button type="button" className={btnCls} onClick={handleAutoLayout} disabled={!graph || !!busy}>
             ⊞ Auto-Layout
           </button>
@@ -1006,6 +1050,7 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
             jobId={jobId}
             node={selectedNode}
             voices={voices}
+            brandKits={brandKits}
             dirty={dirty}
             busy={busy}
             onChangeNode={handleChangeNode}
@@ -1013,12 +1058,20 @@ const CanvasInner: React.FC<NodeStudioCanvasProps> = ({ jobId, onClose, onOpenRe
             onRunNode={handleRunNode}
             onRunFromNode={handleRunFromNode}
             onGeneratePrompt={handleGeneratePrompt}
+            onGenerateHookVariants={handleGenerateHookVariants}
             onUploadAsset={handleUploadNodeAsset}
+            onOpenBrandKits={() => setBrandKitsOpen(true)}
             onOpenRecorder={handleOpenRecorder}
             onClose={() => setSelectedNodeId(null)}
           />
         )}
       </div>
+
+      <BrandKitModal
+        open={brandKitsOpen}
+        onClose={() => setBrandKitsOpen(false)}
+        onUpdated={(kits) => setBrandKits(kits)}
+      />
 
       <QuickAddModal
         open={quickAddOpen}

@@ -8,6 +8,7 @@ import { studioGraph } from 'aws-blocks';
 import { CAPTION_STYLES } from '../../explainer/engine/caption-list';
 import { THEME_IDS } from '../../explainer/engine/theme-list';
 import type { StudioNode, StudioNodeKind } from '../../explainer/graph/schema';
+import type { ResolvedBrandKit } from '../../explainer/graph/brand-kit';
 
 export interface VoiceOption {
   id: string;
@@ -18,6 +19,7 @@ export interface NodeInspectorProps {
   jobId: string;
   node: StudioNode;
   voices: VoiceOption[];
+  brandKits: ResolvedBrandKit[];
   dirty: boolean;
   busy: string;
   onChangeNode: (updated: StudioNode) => void;
@@ -25,7 +27,9 @@ export interface NodeInspectorProps {
   onRunNode: (nodeId: string, force?: boolean) => Promise<void>;
   onRunFromNode: (nodeId: string) => Promise<void>;
   onGeneratePrompt: (nodeId: string) => Promise<void>;
+  onGenerateHookVariants: (scriptNodeId: string) => Promise<void>;
   onUploadAsset: (nodeId: string, file: File) => Promise<void>;
+  onOpenBrandKits: () => void;
   onOpenRecorder: () => void;
   onClose: () => void;
 }
@@ -92,6 +96,7 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   jobId,
   node,
   voices,
+  brandKits,
   dirty,
   busy,
   onChangeNode,
@@ -99,7 +104,9 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   onRunNode,
   onRunFromNode,
   onGeneratePrompt,
+  onGenerateHookVariants,
   onUploadAsset,
+  onOpenBrandKits,
   onOpenRecorder,
   onClose,
 }) => {
@@ -362,11 +369,48 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                         onChange={(e) => patchConfig({ brief: e.target.value || undefined })}
                       />
                     </div>
+                    <div>
+                      <label className={labelCls}>Landing Page URL (Optional Offer Extraction)</label>
+                      <input
+                        type="url"
+                        className={inputCls}
+                        placeholder="https://yourproduct.com/offer"
+                        value={node.config.landingPageUrl ?? ''}
+                        onChange={(e) => patchConfig({ landingPageUrl: e.target.value.trim() || undefined })}
+                      />
+                    </div>
                   </>
                 )}
 
                 {node.kind === 'script' && (
                   <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className={labelCls}>Marketing Preset</label>
+                        <select
+                          className={inputCls}
+                          value={node.config.preset ?? 'tech-explainer'}
+                          onChange={(e) => patchConfig({ preset: e.target.value })}
+                        >
+                          <option value="tech-explainer">Tech Explainer (Default)</option>
+                          <option value="pas-ad">PAS Ad (30–45s)</option>
+                          <option value="product-launch">Product Launch (45–60s)</option>
+                          <option value="case-study">Case Study (30–45s)</option>
+                          <option value="listicle">Listicle / Top 3 (45s)</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className={labelCls}>Language</label>
+                        <select
+                          className={inputCls}
+                          value={node.config.language ?? 'en'}
+                          onChange={(e) => patchConfig({ language: e.target.value })}
+                        >
+                          <option value="en">English (EN)</option>
+                          <option value="fr">Français (FR)</option>
+                        </select>
+                      </div>
+                    </div>
                     <div>
                       <label className={labelCls}>Spoken Narration Script</label>
                       <textarea
@@ -389,11 +433,44 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                         onChange={(e) => patchConfig({ minutes: Number(e.target.value) || 2 })}
                       />
                     </div>
+                    <button
+                      type="button"
+                      disabled={!!busy}
+                      onClick={() => runWithAutoSave(onGenerateHookVariants)}
+                      className="w-full rounded-xl border border-violet-400/40 bg-violet-500/15 hover:bg-violet-500/25 px-3 py-2 text-xs font-semibold text-violet-100 transition disabled:opacity-40"
+                    >
+                      {busy === 'hooks' ? '⚡ Branching 3 Hook Variants…' : '⚡ Generate 3 Hook Variants (A/B Test)'}
+                    </button>
                   </>
                 )}
 
                 {node.kind === 'storyboard' && (
                   <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className={labelCls}>Marketing Preset</label>
+                      <select
+                        className={inputCls}
+                        value={node.config.preset ?? 'tech-explainer'}
+                        onChange={(e) => patchConfig({ preset: e.target.value })}
+                      >
+                        <option value="tech-explainer">Tech Explainer</option>
+                        <option value="pas-ad">PAS Ad</option>
+                        <option value="product-launch">Product Launch</option>
+                        <option value="case-study">Case Study</option>
+                        <option value="listicle">Listicle</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className={labelCls}>Language</label>
+                      <select
+                        className={inputCls}
+                        value={node.config.language ?? 'en'}
+                        onChange={(e) => patchConfig({ language: e.target.value })}
+                      >
+                        <option value="en">English (EN)</option>
+                        <option value="fr">Français (FR)</option>
+                      </select>
+                    </div>
                     <div>
                       <label className={labelCls}>Format</label>
                       <select
@@ -745,6 +822,32 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
                         value={node.config.fps}
                         onChange={(e) => patchConfig({ fps: Number(e.target.value) || 30 })}
                       />
+                    </div>
+                    <div className="col-span-2">
+                      <div className="flex items-center justify-between mb-1">
+                        <label className={labelCls}>Brand Kit (Logo, Palette & CTA Outro)</label>
+                        <button
+                          type="button"
+                          onClick={onOpenBrandKits}
+                          className="text-[10px] font-mono text-orange-300 hover:text-orange-200"
+                        >
+                          Manage Kits →
+                        </button>
+                      </div>
+                      <select
+                        className={inputCls}
+                        value={node.config.brandKitId ?? 'educloud-academy'}
+                        onChange={(e) => patchConfig({ brandKitId: e.target.value })}
+                      >
+                        {brandKits.length === 0 && (
+                          <option value="educloud-academy">EduCloud Academy (eCA)</option>
+                        )}
+                        {brandKits.map((k) => (
+                          <option key={k.id} value={k.id}>
+                            {k.name}
+                          </option>
+                        ))}
+                      </select>
                     </div>
                     <div className="col-span-2">
                       <label className={labelCls}>Captions</label>

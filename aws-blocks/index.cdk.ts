@@ -240,6 +240,7 @@ if (!sandboxMode) {
       bucket.arnForObjects('explainer/*/narration-request.json'),
       bucket.arnForObjects('explainer/*/graph.json'),
       bucket.arnForObjects('explainer/*/nodes/*'),
+      bucket.arnForObjects('explainer/brand-kits/*'),
     ],
   }));
   blocksStack.executionRole.addToPrincipalPolicy(new iam.PolicyStatement({
