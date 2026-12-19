@@ -166,7 +166,7 @@ function draw() {
           <!-- Header -->
           <div class="flex items-center justify-between px-6 py-4 border-b border-white/10">
             <div>
-              <div class="text-[10px] font-mono uppercase tracking-widest text-[#22E55E]">Getting Started</div>
+              <div class="text-[10px] font-mono uppercase tracking-widest text-[#FB923C]">Getting Started</div>
               <h2 class="text-base font-semibold text-white">Studio Tutorials & Playbooks</h2>
             </div>
             <div class="flex items-center gap-2">
@@ -192,11 +192,11 @@ function draw() {
                   <button
                     type="button"
                     class="shrink-0 md:shrink w-56 md:w-full text-left rounded-xl border p-3 transition ${g.id === guide.id
-                      ? 'border-[#22E55E]/60 bg-[#22E55E]/10'
+                      ? 'border-[#EC4899]/60 bg-gradient-to-r from-[#EC4899]/10 to-[#FB923C]/10'
                       : 'border-white/10 bg-white/[0.02] hover:bg-white/[0.05]'}"
                     @click=${() => { activeId = g.id; draw(); }}
                   >
-                    <div class="text-[10px] font-mono tracking-wider ${g.id === guide.id ? 'text-[#22E55E]' : 'text-zinc-500'}">${g.badge}</div>
+                    <div class="text-[10px] font-mono tracking-wider ${g.id === guide.id ? 'text-[#FB923C]' : 'text-zinc-500'}">${g.badge}</div>
                     <div class="text-xs font-semibold text-white mt-1 leading-snug">${g.title}</div>
                     <div class="text-[10px] font-mono text-zinc-500 mt-1">${g.duration}</div>
                   </button>
@@ -207,7 +207,7 @@ function draw() {
             <!-- Active Guide Content -->
             <div class="md:col-span-8 p-6 overflow-y-auto space-y-5">
               <div class="space-y-1.5">
-                <span class="inline-flex items-center px-2 py-0.5 rounded-md bg-[#22E55E]/10 border border-[#22E55E]/30 text-[10px] font-mono text-[#22E55E]">${guide.badge}</span>
+                <span class="inline-flex items-center px-2 py-0.5 rounded-md bg-[#EC4899]/10 border border-[#EC4899]/30 text-[10px] font-mono text-[#FB923C]">${guide.badge}</span>
                 <h3 class="text-xl font-semibold tracking-tight text-white">${guide.title}</h3>
                 <p class="text-sm text-zinc-400 leading-relaxed">${guide.summary}</p>
               </div>
@@ -216,7 +216,7 @@ function draw() {
                 ${guide.steps.map(
                   (s, i) => html`
                     <div class="rounded-xl border border-white/10 bg-white/[0.02] p-4 flex gap-3.5">
-                      <div class="w-6 h-6 rounded-lg bg-zinc-900 border border-zinc-700 text-xs font-mono font-semibold text-[#22E55E] flex items-center justify-center shrink-0 mt-0.5">
+                      <div class="w-6 h-6 rounded-lg bg-zinc-900 border border-zinc-700 text-xs font-mono font-semibold text-[#FB923C] flex items-center justify-center shrink-0 mt-0.5">
                         ${i + 1}
                       </div>
                       <div class="space-y-1">
@@ -236,7 +236,7 @@ function draw() {
                 <span class="text-[11px] font-mono text-zinc-500">${guide.duration}</span>
                 <button
                   type="button"
-                  class="rounded-xl bg-[#22E55E] hover:bg-[#1FD155] text-black text-xs font-semibold px-4 py-2 transition"
+                  class="rounded-xl bg-gradient-to-r from-[#EC4899] to-[#FB923C] hover:brightness-110 text-white text-xs font-semibold px-4 py-2 transition"
                   @click=${() => { closeTutorials(); guide.run(actions); }}
                 >${guide.ctaLabel}</button>
               </div>

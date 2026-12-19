@@ -176,10 +176,10 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
 
   const skipPasskey = () => { localStorage.setItem(OFFERED_KEY, '1'); finish(); };
 
-  const primary = 'w-full py-2.5 px-4 rounded-lg bg-[#22E55E] hover:bg-[#1FD155] text-black text-sm font-semibold transition disabled:opacity-50 cursor-pointer';
+  const primary = 'w-full py-2.5 px-4 rounded-lg bg-gradient-to-r from-[#EC4899] to-[#FB923C] hover:brightness-110 text-white text-sm font-semibold transition disabled:opacity-50 cursor-pointer shadow-lg shadow-pink-500/15';
   const secondary = 'w-full py-2.5 px-4 rounded-lg bg-[#16181D] border border-zinc-800 text-sm font-medium text-zinc-200 hover:border-zinc-600 hover:text-white transition disabled:opacity-50 cursor-pointer';
   const link = 'text-xs text-zinc-400 hover:text-white transition cursor-pointer';
-  const field = 'w-full px-3.5 py-2.5 rounded-lg bg-[#16181D] border border-zinc-800 text-sm text-white placeholder:text-zinc-500 outline-none focus:border-[#22E55E] transition';
+  const field = 'w-full px-3.5 py-2.5 rounded-lg bg-[#16181D] border border-zinc-800 text-sm text-white placeholder:text-zinc-500 outline-none focus:border-[#FB923C] transition';
 
   const startView = () => {
     const known = email && !changingEmail;
@@ -260,7 +260,7 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
           <div class="relative z-10 py-10 lg:py-0 max-w-lg space-y-5">
             <h1 class="text-4xl sm:text-5xl font-semibold tracking-tight leading-[1.08]">
               <span class="block text-white">Create studio-grade</span>
-              <span class="block text-[#22E55E]">videos in minutes</span>
+              <span class="block bg-gradient-to-r from-[#EC4899] to-[#FB923C] bg-clip-text text-transparent">videos in minutes</span>
             </h1>
             <p class="text-base text-zinc-400 leading-relaxed">
               Turn any topic, brief, or product URL into branded explainers and high-converting ads — with live site screenshots and a visual node canvas.
@@ -275,9 +275,9 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
         <!-- Right Auth Panel -->
         <section class="flex flex-col items-center justify-center p-8 sm:p-12 bg-[#111215]">
           <div class="w-full max-w-sm space-y-6 text-left">
-            <!-- Minimal emerald emblem -->
-            <div class="w-10 h-10 rounded-xl border border-[#22E55E]/50 bg-[#22E55E]/10 flex items-center justify-center text-[#22E55E] font-mono text-base font-bold">
-              ▶
+            <!-- EduCloud Studio emblem -->
+            <div class="w-10 h-10 rounded-xl border border-[#EC4899]/45 bg-gradient-to-br from-[#EC4899]/15 to-[#FB923C]/15 flex items-center justify-center text-[#FB923C] font-mono text-base font-bold">
+              ⚡
             </div>
 
             ${view === 'start' ? startView() : view === 'code' ? codeView() : passkeyView()}
