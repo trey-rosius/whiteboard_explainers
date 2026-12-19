@@ -2404,6 +2404,7 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
     preset?: MarketingPreset;
     language?: StudioLanguage;
     format?: '9:16' | '16:9';
+    voiceId?: string;
     brandKitId?: string;
     autoRender?: boolean;
   }) {
@@ -2421,6 +2422,8 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
     const landingPageUrl = input?.landingPageUrl?.trim() || undefined;
 
     const kit = (await brandKitStore().get(brandKitId)) ?? undefined;
+    const chosenVoiceId = input?.voiceId && input.voiceId !== 'self' ? input.voiceId : kit?.defaultVoiceId;
+    const chosenNarration = input?.voiceId === 'self' ? ('self' as const) : undefined;
     const minutes = preset === 'tech-explainer' ? 1.5 : 0.75;
 
     // Extract landing page copy (if provided) and synthesize the marketing script upfront via Bedrock
@@ -2488,7 +2491,8 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
         theme: kit?.defaultTheme ?? 'auto',
         captions: kit?.defaultCaptions ?? 'auto',
         level: 'beginner',
-        voiceId: kit?.defaultVoiceId,
+        voiceId: chosenVoiceId,
+        ...(chosenNarration ? { narration: chosenNarration } : {}),
         sources: marketingSources,
         batchId: 'marketing-campaign',
       }], 'marketing-campaign');
@@ -2507,7 +2511,8 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
         theme: kit?.defaultTheme ?? 'auto',
         captions: kit?.defaultCaptions ?? 'auto',
         level: 'beginner',
-        voiceId: kit?.defaultVoiceId,
+        voiceId: chosenVoiceId,
+        ...(chosenNarration ? { narration: chosenNarration } : {}),
         sources: marketingSources,
         batchId: 'marketing-campaign',
         state: 'queued',

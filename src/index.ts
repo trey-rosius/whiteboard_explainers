@@ -294,6 +294,7 @@ async function submitMarketing(autoRender: boolean) {
       preset: composer.preset,
       language: composer.language,
       format: composer.format,
+      voiceId: composer.voiceId || undefined,
       brandKitId: composer.brandKitId,
       autoRender,
     });
@@ -777,6 +778,13 @@ function composerCard() {
             </select>
           </div>
           <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Voice</div>
+            <select class=${selectCls} title=${voice?.description ?? ''} @change=${(e: Event) => { composer.voiceId = (e.target as HTMLSelectElement).value; draw(); }}>
+              <option value="self" ?selected=${composer.voiceId === 'self'}>My own voice (record)</option>
+              ${voices.map((v) => html`<option value=${v.id} ?selected=${v.id === composer.voiceId}>${v.name}</option>`)}
+            </select>
+          </div>
+          <div class="w-full sm:w-auto space-y-1">
             <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Language</div>
             ${seg<'en' | 'fr'>([{ value: 'en', label: 'EN' }, { value: 'fr', label: 'FR' }], composer.language, (v) => { composer.language = v; })}
           </div>
@@ -811,6 +819,13 @@ function composerCard() {
             <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Brand Kit</div>
             <select class=${selectCls} @change=${(e: Event) => { composer.brandKitId = (e.target as HTMLSelectElement).value; draw(); }}>
               ${brandKits.map((k) => html`<option value=${k.id} ?selected=${k.id === composer.brandKitId}>${k.name}</option>`)}
+            </select>
+          </div>
+          <div class="w-full sm:w-auto space-y-1">
+            <div class="text-[10px] font-mono uppercase tracking-wider text-zinc-500">Voice</div>
+            <select class=${selectCls} title=${voice?.description ?? ''} @change=${(e: Event) => { composer.voiceId = (e.target as HTMLSelectElement).value; draw(); }}>
+              <option value="self" ?selected=${composer.voiceId === 'self'}>My own voice (record)</option>
+              ${voices.map((v) => html`<option value=${v.id} ?selected=${v.id === composer.voiceId}>${v.name}</option>`)}
             </select>
           </div>
         `}
