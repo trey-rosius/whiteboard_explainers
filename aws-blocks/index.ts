@@ -169,6 +169,8 @@ export const ExplainerJobSchema = z.object({
   rerecord: z.boolean().optional(),
   /** Hidden from the library (soft delete; nothing is removed from S3). */
   archived: z.boolean().optional(),
+  /** Tombstone for non-owner permanent deletes so deleting a video does not reset the free video cap. */
+  deleted: z.boolean().optional(),
   /** Signed-in email of who made it; absent on videos made before the studio had several people (the studio owner's). */
   owner: z.string().optional(),
   /** Story mode: the pictures, notes and numbers this video is made from. */
@@ -271,7 +273,7 @@ function whoAmI(context: any): Promise<string> {
 }
 async function myJob(jobId: unknown, me: string) {
   const job = await explainerJobsTable.get({ jobId: String(jobId ?? '') });
-  return job && ownerOf(job) === me ? job : undefined;
+  return job && !job.deleted && ownerOf(job) === me ? job : undefined;
 }
 async function myPost(postId: unknown, me: string) {
   const post = await scheduledPostsTable.get({ postId: String(postId ?? '') });
@@ -1044,7 +1046,7 @@ export const explainer = new ApiNamespace(scope, 'explainer', (context) => locke
     const pageSize = Math.min(24, Math.max(1, Math.floor(Number(input?.pageSize ?? 9)) || 9));
     const everything = (await Array.fromAsync(explainerJobsTable.scan())).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
     const queuedFifo = everything.filter((j) => j.state === 'queued').sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    const all = everything.filter((j) => ownerOf(j) === me && !!j.archived === !!input?.archived && (!input?.format || j.format === input.format));
+    const all = everything.filter((j) => ownerOf(j) === me && !j.deleted && !!j.archived === !!input?.archived && (!input?.format || j.format === input.format));
     const pages = Math.max(1, Math.ceil(all.length / pageSize));
     const page = Math.min(pages, Math.max(1, Math.floor(Number(input?.page ?? 1)) || 1));
     const slice = all.slice((page - 1) * pageSize, page * pageSize);
@@ -1153,7 +1155,8 @@ export const explainer = new ApiNamespace(scope, 'explainer', (context) => locke
    */
   async deleteForever(jobId: string) {
     const id = String(jobId ?? '');
-    const job = await myJob(id, await whoAmI(context));
+    const me = await whoAmI(context);
+    const job = await myJob(id, me);
     if (!job) throw userError('This video does not exist (it may have been deleted).', 404);
     if (!TERMINAL.has(job.state ?? '')) throw userError('Cancel the video first. Only finished, failed or cancelled videos can be deleted.');
     const posts = await Array.fromAsync(scheduledPostsTable.scan());
@@ -1191,7 +1194,12 @@ export const explainer = new ApiNamespace(scope, 'explainer', (context) => locke
       const parent = await explainerJobsTable.get({ jobId: job.retryOf });
       if (parent?.retriedAs === id) await explainerJobsTable.put({ ...parent, retriedAs: undefined, retryRound: (parent.retryRound ?? 0) + 1 });
     }
-    await explainerJobsTable.delete({ jobId: id });
+    if (me === PRIMARY) {
+      await explainerJobsTable.delete({ jobId: id });
+    } else {
+      // Keep a lightweight tombstone for non-owner accounts so deleting videos cannot reset their 5-video cap.
+      await explainerJobsTable.put({ ...job, deleted: true, archived: true });
+    }
     return { jobId: id, deleted: true };
   },
 
@@ -2409,6 +2417,8 @@ export const studioGraph = new ApiNamespace(scope, 'studioGraph', (context) => l
     autoRender?: boolean;
   }) {
     const me = await whoAmI(context);
+    const quota = await usage(me);
+    if (quota.remaining <= 0) throw userError(limitMessage(quota, 1), 429);
     const topic = String(input?.topic ?? '').trim();
     if (!topic) throw userError('Product or campaign title is required.', 400);
     const preset: MarketingPreset = MARKETING_PRESETS.includes(input?.preset as MarketingPreset)
