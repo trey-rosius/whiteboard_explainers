@@ -2,8 +2,28 @@
 @tailwind components;
 @tailwind utilities;
 
-:root { --background: #000; --foreground: #f4f4f5; }
-body { background-color: var(--background); color: var(--foreground); }
+:root { --background: #090A0D; --foreground: #f4f4f5; }
+body {
+  background-color: var(--background);
+  color: var(--foreground);
+  background-image: radial-gradient(rgba(255, 255, 255, 0.065) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+.studio-dot-grid {
+  background-color: #090A0D;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.075) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+@keyframes studioWaveDrift {
+  0% { transform: translate3d(0, 0, 0); }
+  100% { transform: translate3d(-50%, 0, 0); }
+}
+.studio-wave-track { will-change: transform; }
+.studio-wave-a { animation: studioWaveDrift 26s linear infinite; }
+.studio-wave-b { animation: studioWaveDrift 38s linear infinite reverse; }
+@media (prefers-reduced-motion: reduce) {
+  .studio-wave-a, .studio-wave-b { animation: none; }
+}
 .shimmer-bg { background: linear-gradient(90deg, rgba(39,39,42,.35) 0%, rgba(63,63,70,.55) 50%, rgba(39,39,42,.35) 100%); background-size: 200% 100%; }
 .scrollbar-thin::-webkit-scrollbar { width: 6px; } .scrollbar-thin::-webkit-scrollbar-thumb { background: #27272a; border-radius: 9999px; }
 html { -webkit-text-size-adjust: 100%; }

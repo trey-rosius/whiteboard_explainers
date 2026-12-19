@@ -15,6 +15,7 @@ import { initRecorder, recorderView, stopRecorder, syncRecorder } from './record
 import { attentionCount, calendarView, initCalendar, leaveCalendar, refreshAttention, syncCalendarRoute } from './calendar';
 import { startTour, tourSeen } from './tour';
 import { openTutorials } from './tutorials';
+import { animatedWaves } from './backdrop';
 import { initStory, storyBlocker, storyFields, storyReady, submitStory } from './story';
 import { cropModal, initProof, proof, proofBlocker, proofFields, proofSources, resetProof } from './proof';
 import { html, render, nothing, type TemplateResult } from 'lit-html';
@@ -452,10 +453,11 @@ function draw() {
   document.title = `${due ? `(${due}) ` : ''}${r.view === 'calendar' ? 'Content calendar' : 'Durable Studio'}`;
   render(
     html`
+      ${animatedWaves('studio')}
       ${header()}
-      <main class="${r.view === 'library' ? 'max-w-6xl' : 'max-w-7xl'} mx-auto px-4 sm:px-6 pt-5 sm:py-10 pb-28">${r.view === 'job' ? jobView() : r.view === 'calendar' ? calendarView() : libraryView()}</main>
-      <footer class="hidden sm:block max-w-6xl mx-auto px-6 pb-8 pt-2 text-[11px] font-mono text-zinc-600 flex items-center justify-between">
-        <span class="inline-flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-emerald-500/70"></span>Cloud rendering · us-east-2</span>
+      <main class="relative z-10 ${r.view === 'library' ? 'max-w-6xl' : 'max-w-7xl'} mx-auto px-4 sm:px-6 pt-5 sm:py-10 pb-28">${r.view === 'job' ? jobView() : r.view === 'calendar' ? calendarView() : libraryView()}</main>
+      <footer class="relative z-10 hidden sm:block max-w-6xl mx-auto px-6 pb-8 pt-2 text-[11px] font-mono text-zinc-600 flex items-center justify-between">
+        <span class="inline-flex items-center gap-1.5"><span class="w-1.5 h-1.5 rounded-full bg-[#22E55E]/80"></span>Cloud rendering · us-east-2</span>
       </footer>
       ${tabBar()}
     `,
@@ -537,11 +539,11 @@ function openTutorialsModal(initialGuideId?: string) {
 function header() {
   const view = currentRoute().view;
   return html`
-    <header class="border-b border-zinc-800/80 bg-black/90 backdrop-blur sticky top-0 z-50 pt-[env(safe-area-inset-top)]">
+    <header class="border-b border-white/[0.07] bg-[#090A0D]/80 backdrop-blur-xl sticky top-0 z-50 pt-[env(safe-area-inset-top)]">
       <div class="max-w-6xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-4">
         <button class="flex items-center gap-2.5 hover:opacity-80 transition shrink-0 whitespace-nowrap" title="Video library" @click=${() => navigate(location.pathname)}>
-          <div class="w-7 h-7 rounded-lg bg-zinc-900 border border-zinc-800 flex items-center justify-center text-white text-xs font-mono">⚡</div>
-          <span class="font-semibold text-sm tracking-tight text-white">Studio</span>
+          <div class="w-7 h-7 rounded-lg bg-[#22E55E]/10 border border-[#22E55E]/40 flex items-center justify-center text-[#22E55E] text-xs font-mono font-bold">▶</div>
+          <span class="font-mono font-semibold text-sm tracking-tight text-white">studio</span>
         </button>
         <nav class="hidden sm:flex items-center gap-1 whitespace-nowrap" aria-label="Main">
           ${navLink('Library', location.pathname, view !== 'calendar')}
@@ -627,7 +629,7 @@ function libraryView() {
   return html`
     <section class="space-y-6 sm:space-y-10">
       <div class="hidden sm:block space-y-2">
-        <h1 class="text-3xl sm:text-4xl font-semibold tracking-tight text-white">Create studio-grade videos in minutes.</h1>
+        <h1 class="text-3xl sm:text-4xl font-semibold tracking-tight text-white">Create studio-grade <span class="text-[#22E55E]">videos in minutes.</span></h1>
         <p class="text-sm text-zinc-400 max-w-[65ch]">Turn any topic, brief, or product link into branded explainers and high-converting ads.</p>
       </div>
       ${composerCard()}
@@ -721,7 +723,7 @@ function composerCard() {
   );
 
   return html`
-    <form class="rounded-2xl bg-zinc-900/40 border border-zinc-800 p-4 sm:p-6 space-y-4" @submit=${submit}>
+    <form class="rounded-2xl bg-[#111215]/85 backdrop-blur-md border border-white/[0.08] shadow-2xl shadow-black/40 p-4 sm:p-6 space-y-4" @submit=${submit}>
       <!-- Top Mode Selector -->
       <div class="flex flex-wrap items-center justify-between gap-3" data-tour="modes">
         ${seg<'single' | 'marketing' | 'batch'>([
@@ -837,7 +839,7 @@ function composerCard() {
             >Open in Node Studio</button>
           ` : nothing}
           <button
-            class="flex-1 sm:flex-none rounded-xl bg-white text-black text-sm font-semibold px-6 py-2.5 hover:bg-zinc-200 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap"
+            class="flex-1 sm:flex-none rounded-xl bg-[#22E55E] hover:bg-[#1FD155] text-black text-sm font-semibold px-6 py-2.5 active:scale-[0.98] transition disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap shadow-lg shadow-[#22E55E]/15"
             title=${composer.mode === 'story' ? storyBlocker() : ''}
             ?disabled=${!canSubmit}
           >${submitting ? 'Queueing…' : composer.mode === 'batch' ? `Generate ${batchTopics().length || ''} Video${batchTopics().length === 1 ? '' : 's'}` : 'Generate Video'}</button>

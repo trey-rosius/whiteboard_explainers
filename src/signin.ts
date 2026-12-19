@@ -4,6 +4,7 @@
  */
 import { authApi } from 'aws-blocks';
 import { html, render, nothing } from 'lit-html';
+import { animatedWaves } from './backdrop';
 
 const EMAIL_KEY = 'studio.email';
 const OFFERED_KEY = 'studio.passkeyOffered';
@@ -247,16 +248,16 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
     if (closed) return;
     render(html`
       <main class="min-h-screen grid grid-cols-1 lg:grid-cols-2 bg-[#090A0D] text-white">
-        <!-- Left Hero Panel (dot-grid dark canvas) -->
+        <!-- Left Hero Panel (dot-grid dark canvas + animated emerald waves) -->
         <section
-          class="relative flex flex-col justify-between p-8 sm:p-12 lg:p-14 border-b lg:border-b-0 lg:border-r border-white/[0.06]"
-          style="background-color:#090A0D;background-image:radial-gradient(rgba(255,255,255,0.07) 1px, transparent 1px);background-size:24px 24px;"
+          class="studio-dot-grid relative overflow-hidden flex flex-col justify-between p-8 sm:p-12 lg:p-14 border-b lg:border-b-0 lg:border-r border-white/[0.06]"
         >
-          <div class="flex items-center gap-2.5">
+          ${animatedWaves('login')}
+          <div class="relative z-10 flex items-center gap-2.5">
             <span class="font-mono text-lg font-semibold tracking-tight text-white">studio</span>
           </div>
 
-          <div class="py-10 lg:py-0 max-w-lg space-y-5">
+          <div class="relative z-10 py-10 lg:py-0 max-w-lg space-y-5">
             <h1 class="text-4xl sm:text-5xl font-semibold tracking-tight leading-[1.08]">
               <span class="block text-white">Create studio-grade</span>
               <span class="block text-[#22E55E]">videos in minutes</span>
@@ -266,7 +267,7 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
             </p>
           </div>
 
-          <div class="text-xs font-mono text-zinc-500">
+          <div class="relative z-10 text-xs font-mono text-zinc-500">
             Passwordless sign-in · Private library per account · Built-in Brand Kits
           </div>
         </section>
