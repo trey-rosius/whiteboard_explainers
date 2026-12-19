@@ -47,7 +47,7 @@ const countMatch = (evs: PipelineEvent[], re: RegExp) => evs.filter((e) => re.te
 const STEPS: StepDef[] = [
   { id: 'ingest', title: 'Queue & Ingest', service: 'Blocks API · SQS · slot admission · preflight', icon: Webhook, stages: ['queued', 'preflight'], idle: 'Job queued in SQS, admitted when a slot frees',
     badge: (_evs, st) => (st === 'running' ? (live?.job?.status?.queuePosition ? `Queue #${live.job.status.queuePosition}` : 'Admitting') : 'SQS · 202') },
-  { id: 'research', title: 'Research Agent', service: 'Claude tool use · Tavily search · fact sheet', icon: Search, stages: ['researching'], idle: 'Searches the web and builds a sourced fact sheet',
+  { id: 'research', title: 'Research Agent', service: '5-agent Bedrock swarm · Nova live web grounding', icon: Search, stages: ['researching'], idle: 'Searches the web and builds a sourced fact sheet',
     badge: (evs, st) => { const r = live?.job?.status?.research; if (live?.job?.story) return st === 'idle' ? 'Your pictures' : r ? `${r.reads} pictures` : 'Looking'; if (st === 'idle') return 'Live sources'; if (r) return r.degraded ? 'No sources' : `${r.facts} facts · ${r.sources.length} src`; const n = countMatch(evs, /^(Searching|Reading)/); return n ? `${n} lookups` : 'Searching'; } },
   { id: 'script', title: 'Claude Script', service: 'Amazon Bedrock · validator', icon: Sparkles, stages: ['writing-script', 'validating', 'awaiting-approval'], idle: 'Teaching plan, narration with cues, storyboard',
     badge: (evs, st) => { const n = countMatch(evs, /^Pass \d/); return st === 'idle' ? 'Flagship AI' : n ? `${n} pass${n > 1 ? 'es' : ''}` : 'Drafting'; } },
