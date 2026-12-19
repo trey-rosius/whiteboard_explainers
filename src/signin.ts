@@ -175,44 +175,119 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
 
   const skipPasskey = () => { localStorage.setItem(OFFERED_KEY, '1'); finish(); };
 
-  const primary = 'w-full py-3 rounded-xl bg-white text-black text-sm font-semibold hover:bg-zinc-200 transition disabled:opacity-50';
-  const secondary = 'w-full py-3 rounded-xl border border-zinc-800 text-sm text-zinc-200 hover:border-zinc-600 transition disabled:opacity-50';
-  const link = 'text-xs text-zinc-500 hover:text-white transition';
-  const field = 'w-full px-4 py-3 rounded-xl bg-black border border-zinc-800 text-base text-white outline-none focus:border-zinc-500';
+  const primary = 'w-full py-2.5 px-4 rounded-lg bg-[#22E55E] hover:bg-[#1FD155] text-black text-sm font-semibold transition disabled:opacity-50 cursor-pointer';
+  const secondary = 'w-full py-2.5 px-4 rounded-lg bg-[#16181D] border border-zinc-800 text-sm font-medium text-zinc-200 hover:border-zinc-600 hover:text-white transition disabled:opacity-50 cursor-pointer';
+  const link = 'text-xs text-zinc-400 hover:text-white transition cursor-pointer';
+  const field = 'w-full px-3.5 py-2.5 rounded-lg bg-[#16181D] border border-zinc-800 text-sm text-white placeholder:text-zinc-500 outline-none focus:border-[#22E55E] transition';
 
   const startView = () => {
     const known = email && !changingEmail;
     return html`
-      ${known ? html`<p class="text-sm text-zinc-400 break-all">${email}</p>` : html`
-        <input id="signin-email" class=${field} type="email" autocomplete="username webauthn" placeholder="you@example.com" aria-label="Email" .value=${email}
-          @input=${(e: Event) => { email = (e.target as HTMLInputElement).value; }}
-          @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && email.trim()) sendCode(); }} />`}
-      ${known && passkeysWork() ? html`<button class=${primary} ?disabled=${busy} @click=${usePasskey}>Sign in with passkey</button>` : nothing}
-      <button class=${known && passkeysWork() ? secondary : primary} ?disabled=${busy} @click=${() => { if (email.trim()) sendCode(); else error = 'Enter your email first.'; draw(); }}>Email me a code</button>
-      ${known ? html`<button class=${link} @click=${() => { changingEmail = true; error = ''; draw(); }}>Use a different email</button>` : nothing}`;
+      <div class="space-y-1.5">
+        <h2 class="text-2xl font-semibold tracking-tight text-white">Welcome back</h2>
+        <p class="text-sm text-zinc-400">
+          ${known
+            ? html`Sign in to continue to Studio.`
+            : html`New to Studio? <span class="text-white">Enter your email</span> to create an account automatically.`}
+        </p>
+      </div>
+      <div class="space-y-4 pt-2">
+        ${known ? html`
+          <div class="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg bg-[#16181D] border border-zinc-800">
+            <span class="text-sm text-zinc-200 truncate">${email}</span>
+            <button type="button" class=${link} @click=${() => { changingEmail = true; error = ''; draw(); }}>Change</button>
+          </div>
+        ` : html`
+          <div class="space-y-1.5 text-left">
+            <label for="signin-email" class="block text-xs font-medium text-zinc-300">Email <span class="text-rose-400">*</span></label>
+            <input id="signin-email" class=${field} type="email" autocomplete="username webauthn" placeholder="you@work.com" .value=${email}
+              @input=${(e: Event) => { email = (e.target as HTMLInputElement).value; }}
+              @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter' && email.trim()) sendCode(); }} />
+          </div>
+        `}
+        <div class="space-y-2.5">
+          ${known && passkeysWork() ? html`<button type="button" class=${primary} ?disabled=${busy} @click=${usePasskey}>${busy ? 'Checking passkey…' : 'Sign in with passkey'}</button>` : nothing}
+          <button type="button" class=${known && passkeysWork() ? secondary : primary} ?disabled=${busy} @click=${() => { if (email.trim()) sendCode(); else error = 'Enter your email first.'; draw(); }}>
+            ${busy ? 'Sending code…' : 'Email me a code'}
+          </button>
+        </div>
+      </div>`;
   };
 
   const codeView = () => html`
-    <p class="text-sm text-zinc-400">Enter the code we sent to <span class="text-zinc-200 break-all">${email}</span>.</p>
-    <input id="signin-code" class="${field} tracking-widest text-center" inputmode="numeric" autocomplete="one-time-code" aria-label="Code"
-      @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') submitCode((e.target as HTMLInputElement).value); }} />
-    <button class=${primary} ?disabled=${busy} @click=${() => submitCode((document.getElementById('signin-code') as HTMLInputElement).value)}>Sign in</button>
-    <button class=${link} @click=${() => { view = 'start'; error = ''; draw(); }}>Back</button>`;
+    <div class="space-y-1.5">
+      <h2 class="text-2xl font-semibold tracking-tight text-white">Check your email</h2>
+      <p class="text-sm text-zinc-400">Enter the verification code sent to <span class="text-zinc-200 break-all">${email}</span>.</p>
+    </div>
+    <div class="space-y-4 pt-2">
+      <div class="space-y-1.5 text-left">
+        <label for="signin-code" class="block text-xs font-medium text-zinc-300">Verification code <span class="text-rose-400">*</span></label>
+        <input id="signin-code" class="${field} tracking-[0.28em] text-center font-mono text-base" inputmode="numeric" autocomplete="one-time-code" placeholder="000000"
+          @keydown=${(e: KeyboardEvent) => { if (e.key === 'Enter') submitCode((e.target as HTMLInputElement).value); }} />
+      </div>
+      <button type="button" class=${primary} ?disabled=${busy} @click=${() => submitCode((document.getElementById('signin-code') as HTMLInputElement).value)}>
+        ${busy ? 'Verifying…' : 'Sign in'}
+      </button>
+      <div class="text-center">
+        <button type="button" class=${link} @click=${() => { view = 'start'; error = ''; draw(); }}>← Use a different email</button>
+      </div>
+    </div>`;
 
   const passkeyView = () => html`
-    <p class="text-sm text-zinc-400">Next time, sign in with Face ID or your fingerprint instead of waiting for an email.</p>
-    <button class=${primary} ?disabled=${busy} @click=${savePasskey}>Save a passkey</button>
-    <button class=${link} @click=${skipPasskey}>Not now</button>`;
+    <div class="space-y-1.5">
+      <h2 class="text-2xl font-semibold tracking-tight text-white">Faster sign-in</h2>
+      <p class="text-sm text-zinc-400">Next time, sign in with Face ID or Touch ID instead of waiting for an email code.</p>
+    </div>
+    <div class="space-y-2.5 pt-2">
+      <button type="button" class=${primary} ?disabled=${busy} @click=${savePasskey}>${busy ? 'Saving…' : 'Save a passkey'}</button>
+      <button type="button" class=${secondary} ?disabled=${busy} @click=${skipPasskey}>Not now</button>
+    </div>`;
 
   function draw() {
     if (closed) return;
     render(html`
-      <main class="min-h-screen flex items-center justify-center p-6">
-        <div class="w-full max-w-sm rounded-3xl bg-zinc-900/30 border border-zinc-800 p-8 flex flex-col gap-4 text-center">
-          <h1 class="text-xl font-semibold text-white">Durable Studio</h1>
-          ${view === 'start' ? startView() : view === 'code' ? codeView() : passkeyView()}
-          ${error ? html`<p role="alert" class="text-sm text-rose-400">${error}</p>` : nothing}
-        </div>
+      <main class="min-h-screen grid grid-cols-1 lg:grid-cols-2 bg-[#090A0D] text-white">
+        <!-- Left Hero Panel (dot-grid dark canvas) -->
+        <section
+          class="relative flex flex-col justify-between p-8 sm:p-12 lg:p-14 border-b lg:border-b-0 lg:border-r border-white/[0.06]"
+          style="background-color:#090A0D;background-image:radial-gradient(rgba(255,255,255,0.07) 1px, transparent 1px);background-size:24px 24px;"
+        >
+          <div class="flex items-center gap-2.5">
+            <span class="font-mono text-lg font-semibold tracking-tight text-white">studio</span>
+          </div>
+
+          <div class="py-10 lg:py-0 max-w-lg space-y-5">
+            <h1 class="text-4xl sm:text-5xl font-semibold tracking-tight leading-[1.08]">
+              <span class="block text-white">Create studio-grade</span>
+              <span class="block text-[#22E55E]">videos in minutes</span>
+            </h1>
+            <p class="text-base text-zinc-400 leading-relaxed">
+              Turn any topic, brief, or product URL into branded explainers and high-converting ads — with live site screenshots and a visual node canvas.
+            </p>
+          </div>
+
+          <div class="text-xs font-mono text-zinc-500">
+            Passwordless sign-in · Private library per account · Built-in Brand Kits
+          </div>
+        </section>
+
+        <!-- Right Auth Panel -->
+        <section class="flex flex-col items-center justify-center p-8 sm:p-12 bg-[#111215]">
+          <div class="w-full max-w-sm space-y-6 text-left">
+            <!-- Minimal emerald emblem -->
+            <div class="w-10 h-10 rounded-xl border border-[#22E55E]/50 bg-[#22E55E]/10 flex items-center justify-center text-[#22E55E] font-mono text-base font-bold">
+              ▶
+            </div>
+
+            ${view === 'start' ? startView() : view === 'code' ? codeView() : passkeyView()}
+
+            ${error ? html`<p role="alert" class="text-xs font-mono text-rose-400 bg-rose-500/10 border border-rose-500/25 rounded-lg px-3 py-2">${error}</p>` : nothing}
+
+            <p class="text-[11px] text-zinc-500 text-center pt-2">
+              No passwords required · Sign in with an emailed one-time code or passkey.
+            </p>
+          </div>
+        </section>
       </main>`, root);
   }
 

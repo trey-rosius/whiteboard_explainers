@@ -14,6 +14,7 @@ import { isSignedOutError, requireSignIn, signOut } from './signin';
 import { initRecorder, recorderView, stopRecorder, syncRecorder } from './recorder';
 import { attentionCount, calendarView, initCalendar, leaveCalendar, refreshAttention, syncCalendarRoute } from './calendar';
 import { startTour, tourSeen } from './tour';
+import { openTutorials } from './tutorials';
 import { initStory, storyBlocker, storyFields, storyReady, submitStory } from './story';
 import { cropModal, initProof, proof, proofBlocker, proofFields, proofSources, resetProof } from './proof';
 import { html, render, nothing, type TemplateResult } from 'lit-html';
@@ -509,6 +510,30 @@ async function openMarketingCampaignModal() {
   activeModalOverlay = { unmount: mounted.unmount, el };
 }
 
+function openTutorialsModal(initialGuideId?: string) {
+  openTutorials(
+    {
+      onTryMarketing: () => {
+        if (currentRoute().view !== 'library') navigate(location.pathname);
+        composer.mode = 'marketing';
+        composer.format = '9:16';
+        draw();
+        requestAnimationFrame(() => document.querySelector<HTMLInputElement>('[data-tour="topic"]')?.focus());
+      },
+      onTryExplainer: () => {
+        if (currentRoute().view !== 'library') navigate(location.pathname);
+        composer.mode = 'single';
+        proof.on = false;
+        draw();
+        requestAnimationFrame(() => document.querySelector<HTMLInputElement>('[data-tour="topic"]')?.focus());
+      },
+      onOpenBrandKits: () => { void openBrandKitManager(); },
+      onStartTour: () => { tour(); },
+    },
+    initialGuideId,
+  );
+}
+
 function header() {
   const view = currentRoute().view;
   return html`
@@ -522,13 +547,20 @@ function header() {
           ${navLink('Library', location.pathname, view !== 'calendar')}
           <button
             type="button"
+            data-tour="brandkits"
             class="px-3 py-1.5 rounded-lg text-sm text-zinc-400 hover:text-white transition whitespace-nowrap"
             @click=${() => { void openBrandKitManager(); }}
           >Brand Kits</button>
           ${navLink('Calendar', `${location.pathname}?view=calendar`, view === 'calendar', attentionCount())}
+          <button
+            type="button"
+            data-tour="tutorials"
+            class="px-3 py-1.5 rounded-lg text-sm text-zinc-400 hover:text-white transition whitespace-nowrap"
+            @click=${() => openTutorialsModal()}
+          >Tutorials</button>
         </nav>
         <div class="flex items-center gap-4 shrink-0 whitespace-nowrap">
-          <button data-tour="tour" class="py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" title="Show the tour of the studio again" @click=${tour}>Tour</button>
+          <button data-tour="tour" class="py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" title="Show the interactive tour again" @click=${tour}>Tour</button>
           <button class="py-2 text-xs text-zinc-500 hover:text-white transition whitespace-nowrap" @click=${signOut}>Sign out</button>
         </div>
       </div>
@@ -563,6 +595,34 @@ function seg<T extends string | number>(options: Array<{ value: T; label: string
   `;
 }
 
+function quickStartStrip() {
+  if (!library.data || library.data.total > 0 || library.filter !== 'all') return nothing;
+  const card = (badge: string, title: string, desc: string, guideId: string) => html`
+    <button
+      type="button"
+      class="text-left rounded-2xl border border-zinc-800/90 bg-zinc-900/30 hover:border-zinc-600 hover:bg-zinc-900/60 p-4 space-y-1.5 transition"
+      @click=${() => openTutorialsModal(guideId)}
+    >
+      <div class="text-[10px] font-mono tracking-wider text-[#22E55E]">${badge}</div>
+      <div class="text-sm font-semibold text-white">${title}</div>
+      <p class="text-xs text-zinc-400 leading-relaxed">${desc}</p>
+    </button>
+  `;
+  return html`
+    <div class="space-y-3">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-mono uppercase tracking-wider text-zinc-500">Quick-start tutorials</span>
+        <button type="button" class="text-xs text-zinc-400 hover:text-white transition" @click=${() => openTutorialsModal()}>View all guides →</button>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        ${card('01 · ADS', 'Ad from any URL', 'Paste a product link — Studio photographs the live site and highlights features automatically.', 'marketing')}
+        ${card('02 · BRANDING', 'Set up your Brand Kit', 'Upload your logo, pick brand colors, and customize your closing CTA card.', 'brand-kits')}
+        ${card('03 · NODE STUDIO', '3 A/B Hook Variants', 'Open any finished video in Node Studio to layer Veo B-roll, music, or test 3 hooks.', 'node-studio')}
+      </div>
+    </div>
+  `;
+}
+
 function libraryView() {
   return html`
     <section class="space-y-6 sm:space-y-10">
@@ -571,6 +631,7 @@ function libraryView() {
         <p class="text-sm text-zinc-400 max-w-[65ch]">Turn any topic, brief, or product link into branded explainers and high-converting ads.</p>
       </div>
       ${composerCard()}
+      ${quickStartStrip()}
       ${libraryGrid()}
     </section>
   `;
@@ -662,7 +723,7 @@ function composerCard() {
   return html`
     <form class="rounded-2xl bg-zinc-900/40 border border-zinc-800 p-4 sm:p-6 space-y-4" @submit=${submit}>
       <!-- Top Mode Selector -->
-      <div class="flex flex-wrap items-center justify-between gap-3">
+      <div class="flex flex-wrap items-center justify-between gap-3" data-tour="modes">
         ${seg<'single' | 'marketing' | 'batch'>([
           { value: 'single', label: 'Explainer' },
           { value: 'marketing', label: 'Marketing Ad' },
@@ -757,6 +818,7 @@ function composerCard() {
       <div class="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-zinc-800/70">
         <button
           type="button"
+          data-tour="advanced"
           class="inline-flex items-center gap-2 text-xs text-zinc-400 hover:text-white transition py-1"
           aria-expanded=${composer.showAdvanced}
           @click=${() => { composer.showAdvanced = !composer.showAdvanced; draw(); }}

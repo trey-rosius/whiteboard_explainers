@@ -8,18 +8,18 @@ import { html, render, nothing } from 'lit-html';
 type Step = { target: string; title: string; text: string };
 
 const STEPS: Step[] = [
-  { target: 'topic', title: 'Start with a topic', text: 'Type what the video is about: a topic, a news headline or a link. The research agent reads up on it first, so the facts are checked.' },
-  { target: 'brief', title: 'Steer it (optional)', text: 'Say who it is for, an example to use, or points it must cover.' },
-  { target: 'shape', title: 'Pick the shape', text: '9:16 is for TikTok, Reels and Shorts. 16:9 is for YouTube. Then choose the length, and the level: beginner, intermediate or advanced.' },
-  { target: 'voice', title: 'Choose the voice', text: 'Pick "My own voice" to narrate it yourself. The script is written first, then the video waits for you to record each scene, with or without your camera.' },
-  { target: 'look', title: 'Choose the look', text: 'A background style and a caption style. Auto picks ones that suit the topic and read well.' },
-  { target: 'generate', title: 'Make the video', text: 'It takes a few minutes. The counter next to it shows how many videos you have left.' },
-  { target: 'library', title: 'Your videos', text: 'Everything you make shows up here, and only you can see it. Open one to watch it being made, record your voice, or download it.' },
-  { target: 'calendar', title: 'Plan your posts', text: 'Schedule videos for TikTok, YouTube and Instagram, and get the caption and hashtags ready to paste.' },
-  { target: 'tour', title: 'That\'s it', text: 'Open this tour again any time from here.' },
+  { target: 'modes', title: 'Choose what to create', text: 'Switch between Explainer (animated whiteboard breakdowns), Marketing Ad (high-converting ads with live site screenshots), or Batch (up to 10 videos at once).' },
+  { target: 'topic', title: 'Start with a topic or URL', text: 'Type a topic, brief, or paste any product URL. In Marketing Ad mode, Studio automatically photographs your site and zooms/highlights key features.' },
+  { target: 'shape', title: 'Set format, voice & brand', text: 'Pick 9:16 for Reels/Shorts or 16:9 for YouTube, choose an AI voice (or record your own), and select your Brand Kit.' },
+  { target: 'advanced', title: 'Optional style controls', text: 'Auto picks clean themes and captions for you. Expand this anytime to customize themes, captions, Proof mode, or Photo Story mode.' },
+  { target: 'generate', title: 'Generate your video', text: 'Hit Generate Video to render end-to-end in the cloud (~4 min), or open any video in Node Studio to add B-roll, music, and 3 A/B hook variants.' },
+  { target: 'brandkits', title: 'Your Brand Kits', text: 'Upload your logo, pick brand colors, and set your CTA headline & URL so every video finishes with your own branded outro.' },
+  { target: 'tutorials', title: 'Tutorials & playbooks', text: 'Open step-by-step guides for Marketing Ads, Explainers, Brand Kits, and Node Studio anytime from here.' },
+  { target: 'library', title: 'Your private library', text: 'Everything you make appears here — only you can see it. Click any video to watch, download, or open in Node Studio.' },
+  { target: 'calendar', title: 'Schedule & publish', text: 'Plan posts for TikTok, YouTube, and Instagram with auto-generated captions and hashtags.' },
 ];
 
-const SEEN_KEY = 'studio-tour-v1';
+const SEEN_KEY = 'studio-tour-v2';
 let host: HTMLDivElement | null = null;
 let index = 0;
 let steps: Step[] = [];
