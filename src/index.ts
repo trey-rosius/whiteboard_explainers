@@ -450,7 +450,7 @@ function scrollLog() {
 function draw() {
   const r = currentRoute();
   const due = attentionCount();
-  document.title = `${due ? `(${due}) ` : ''}${r.view === 'calendar' ? 'Content calendar' : 'Durable Studio'}`;
+  document.title = `${due ? `(${due}) ` : ''}${r.view === 'calendar' ? 'Content calendar · Educloud Studio' : 'Create studio-grade videos in minutes · Educloud Studio'}`;
   render(
     html`
       ${animatedWaves('studio')}
