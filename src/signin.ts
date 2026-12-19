@@ -69,6 +69,7 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
   let changingEmail = !email;
   let busy = false;
   let error = '';
+  let info = '';
   let pending: Action | undefined;
   let closed = false;
   let finish = () => {};
@@ -80,7 +81,7 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
 
   /** Runs one step, with the shared busy state and error display. */
   const step = async (work: () => Promise<void>) => {
-    busy = true; error = ''; draw();
+    busy = true; error = ''; info = ''; draw();
     try { await work(); } catch (e) { error = fail(e); }
     busy = false; draw();
   };
@@ -160,18 +161,26 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
       if (confirmed.error) throw new Error(confirmed.error);
       if (confirmed.state === 'signedIn') { done(true); return; }
       if (confirmed.actions?.some((a) => a.name === 'autoSignIn')) {
-        advance(await api.setAuthState({ action: 'autoSignIn', username: email }), true);
-        if (pending) {
-          const el = document.getElementById('signin-code') as HTMLInputElement | null;
-          if (el) el.value = '';
-          view = 'code';
+        const auto: AuthState = await api.setAuthState({ action: 'autoSignIn', username: email });
+        if (auto.state === 'signedIn') { done(true); return; }
+        if (!auto.error) {
+          advance(auto, true);
+          if (pending) {
+            const el = document.getElementById('signin-code') as HTMLInputElement | null;
+            if (el) el.value = '';
+            info = 'Account verified! Enter the sign-in code we just emailed you.';
+            view = 'code';
+          }
+          return;
         }
-        return;
+        // Cognito USER_AUTH + EMAIL_OTP can reject the SignUp autoSignIn session bridge ("Not authorized").
+        // Fall through to a clean EMAIL_OTP signIn so the newly confirmed user can sign right in.
       }
       advance(await api.setAuthState({ action: 'signIn', username: email, password: '' }), true);
       if (pending) {
         const el = document.getElementById('signin-code') as HTMLInputElement | null;
         if (el) el.value = '';
+        info = 'Account verified! Enter the sign-in code we just emailed you.';
         view = 'code';
       }
       return;
@@ -236,6 +245,7 @@ export async function requireSignIn(root: HTMLElement): Promise<void> {
       <p class="text-sm text-zinc-400">Enter the verification code sent to <span class="text-zinc-200 break-all">${email}</span>.</p>
     </div>
     <div class="space-y-4 pt-2">
+      ${info ? html`<p class="rounded-lg bg-emerald-500/10 border border-emerald-500/30 px-3.5 py-2.5 text-xs text-emerald-300 text-left">${info}</p>` : nothing}
       <div class="space-y-1.5 text-left">
         <label for="signin-code" class="block text-xs font-medium text-zinc-300">Verification code <span class="text-rose-400">*</span></label>
         <input id="signin-code" class="${field} tracking-[0.28em] text-center font-mono text-base" inputmode="numeric" autocomplete="one-time-code" placeholder="000000"
