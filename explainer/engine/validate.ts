@@ -11,6 +11,8 @@ import { findSpokenLists, screenWords } from './spoken-lists';
 import { findKeyFigures, findMovements } from './emphasis';
 import { parseNarration } from './narration';
 
+const VENDOR_WORDS = new Set(['amazon', 'aws', 'microsoft', 'azure', 'google', 'cloud']);
+
 export interface ValidationResult {
   ok: boolean;
   errors: Issue[];
@@ -41,7 +43,7 @@ export function validate(raw: unknown, opts: CompileOptions = {}): ValidationRes
     const ps = plan.scenes[si];
     if (sc.kind === 'board' && ps) sceneChecks(sc, ps, format, plan.fps, issues, si === spec.scenes.length - 1, spec.scenes.slice(0, si).some((x) => x.kind === 'board'), !!spec.presenter);
     if (sc.kind === 'title' && ps && ps.durationInFrames / plan.fps > TITLE_MAX_SECONDS) {
-      issues.push({ level: 'warn', code: 'TITLE_LONG', where: `scene "${sc.id}"`, scene: sc.id, message: `The title screen holds for ${(ps.durationInFrames / plan.fps).toFixed(1)}s (keep it under ${TITLE_MAX_SECONDS}s).`, fix: 'Say the title, then one hook of 12 words at most. Move the rest into the first board.' });
+      issues.push({ level: 'warn', code: 'TITLE_LONG', where: `scene "${sc.id}"`, scene: sc.id, message: `The title screen holds for ${(ps.durationInFrames / plan.fps).toFixed(1)}s (keep it under ${TITLE_MAX_SECONDS}s).`, fix: 'Say only the title in one sentence. Move everything else into the first board.' });
     }
   });
 
@@ -61,7 +63,8 @@ export function validate(raw: unknown, opts: CompileOptions = {}): ValidationRes
     }
   }
   if (seconds > 20 * 60) issues.push({ level: 'warn', code: 'LONG_VIDEO', where: 'video', message: `Video is ${(seconds / 60).toFixed(1)} min. Long renders are fine but consider splitting into parts.` });
-  if (!spec.scenes.some((s) => s.kind === 'board')) issues.push({ level: 'error', code: 'NO_BOARD', where: 'video', message: 'Video has no board scenes.' });
+  if (!spec.scenes.some((s) => s.kind === 'board' || s.kind === 'media' || s.kind === 'source')) issues.push({ level: 'error', code: 'NO_BOARD', where: 'video', message: 'Video has no board or media scenes.' });
+  storyChecks(spec, issues);
 
   const dedup = (list: Issue[]) => {
     const seen = new Set<string>();
@@ -82,6 +85,28 @@ export function validate(raw: unknown, opts: CompileOptions = {}): ValidationRes
     plan,
     stats: { scenes: plan.scenes.length, seconds: Math.round(seconds), words, estimatedTiming: plan.scenes.some((s) => s.estimatedTiming) },
   };
+}
+
+/** Every number a story puts on screen must be one the owner wrote down; the pipeline never invents a statistic. */
+function storyChecks(spec: VideoSpec, issues: Issue[]) {
+  const known = new Set(spec.facts.flatMap((f) => f.replace(/,/g, '').match(/\d+(?:\.\d+)?/g) ?? []).map(Number));
+  spec.scenes.forEach((sc, si) => {
+    if (sc.kind !== 'numbers') return;
+    sc.items.forEach((it, k) => {
+      if (!known.has(it.value)) issues.push({ level: 'error', code: 'FACT_UNKNOWN', where: `scenes[${si}] "${sc.id}" items[${k}]`, message: `The counter value ${it.value} is not one of the owner's facts.`, fix: spec.facts.length ? `Use only numbers from the facts: ${spec.facts.join(' · ')}. Otherwise remove this counter.` : 'There are no facts for this video: remove the numbers scene.' });
+    });
+  });
+  // A story of any length wants at least one designed scene between the photos: a drawn board or a title card. The
+  // counters alone do not count, because a photo reel with a numbers scene still reads as an event recap.
+  const photos = spec.scenes.filter((s) => s.kind === 'media').length;
+  if (photos && spec.scenes.length >= 6 && !spec.scenes.some((s) => s.kind === 'board' || s.kind === 'title')) {
+    issues.push({ level: 'warn', code: 'STORY_NO_DESIGN', where: 'video', message: `All ${spec.scenes.length} scenes are photos${spec.scenes.some((s) => s.kind === 'numbers') ? ' and counters' : ''}; nothing is drawn.`, fix: 'Add one designed scene for every two or three photos: a hand-drawn board that shows the idea of the day (before → after, a journey, a flow), a title card for a quote or the one line to remember. Photos still carry the proof; never two designed scenes back to back except a title card into the numbers at the end.' });
+  }
+  if (spec.assets.length) {
+    const used = new Set(spec.scenes.flatMap((s) => (s.kind === 'media' || s.kind === 'numbers') && s.asset ? [s.asset] : []));
+    const unused = spec.assets.filter((a) => !used.has(a.id));
+    if (unused.length && unused.length > spec.assets.length / 2) issues.push({ level: 'warn', code: 'ASSETS_UNUSED', where: 'video', message: `${unused.length} of ${spec.assets.length} photos/clips are never shown (${unused.slice(0, 4).map((a) => a.id).join(', ')}).`, fix: 'The owner chose these pictures: show more of them, each on its own media scene, unless they really are weaker than the ones used.' });
+  }
 }
 
 function zodToIssue(z: ZodIssue): Issue {
@@ -154,6 +179,21 @@ function textLimits(spec: VideoSpec, format: Format, issues: Issue[]) {
       lim(w, 'Subtitle', sc.subtitle, LIMITS.subtitle, [...P, 'subtitle']);
       return;
     }
+    if (sc.kind === 'media') {
+      lim(w, 'Overlay', sc.overlay, vertical ? 28 : 40, [...P, 'overlay']);
+      lim(w, 'Caption', sc.caption, vertical ? 40 : 60, [...P, 'caption']);
+      return;
+    }
+    if (sc.kind === 'numbers') {
+      lim(w, 'Heading', sc.heading, headingMax, [...P, 'heading']);
+      sc.items.forEach((it, k) => lim(w, 'Counter label', it.label, vertical ? 18 : 28, [...P, 'items', k, 'label']));
+      return;
+    }
+    if (sc.kind === 'talk') {
+      lim(w, 'Overlay', sc.overlay, vertical ? 44 : 60, [...P, 'overlay']);
+      return;
+    }
+    if (sc.kind === 'source') return;
     lim(w, 'Heading', sc.heading, headingMax, [...P, 'heading']);
     sc.elements.forEach((el, ei) => {
       const ew = `${w} element "${el.id}"`;
@@ -250,7 +290,9 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
       posOf[el.id] = gridPos(format, s.pos);
       if (g.box.x < bounds.x || g.box.y < bounds.y || g.box.x + g.box.w > bounds.x + bounds.w || g.box.y + g.box.h > bounds.y + bounds.h) {
         const side = g.box.x < bounds.x ? 'left' : g.box.x + g.box.w > bounds.x + bounds.w ? 'right' : g.box.y < bounds.y ? 'top' : 'bottom';
-        issues.push({ level: 'error', code: 'OUT_OF_BOUNDS', where: `${where} element "${el.id}"`, scene: sc.id, ids: [el.id], data: { frame: f, side, pos: { [el.id]: posOf[el.id] } }, message: `"${el.id}" spills off the ${side} of the safe area (it spans ${gridSpan(g.box)}; the board is x 0–${content.cols}, y 0–${content.rows}).`, fix: `Move it toward the centre (grid centre is [${content.cols / 2}, ${content.rows / 2}]), use size "s", or shorten its text.` });
+        issues.push({ level: 'error', code: 'OUT_OF_BOUNDS', where: `${where} element "${el.id}"`, scene: sc.id, ids: [el.id], data: { frame: f, side, pos: { [el.id]: posOf[el.id] } }, message: `"${el.id}" spills off the ${side} of the safe area (it spans ${gridSpan(g.box)}; the board is x 0–${content.cols}, y 0–${content.rows}).`, fix: el.spec.type === 'table' && format === '9:16' && g.box.w > bounds.w * 0.95
+          ? 'This table is wider than the phone board, and text on a phone never gets smaller than readable, so moving it or size "s" cannot help. Use at most 3 short columns, or give each cloud its own scene with a short list instead of one table.'
+          : `Move it toward the centre (grid centre is [${content.cols / 2}, ${content.rows / 2}]), use size "s", or shorten its text.` });
       } else if (presenter && intersection(g.box, PRESENTER[format].clear) > 0) {
         // Same code as spilling off the board, so the auto-layout moves it out of the corner too.
         // How far up or left its centre must go for the box to clear the circle's rectangle, in grid units.
@@ -444,7 +486,7 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
   };
   for (const fig of findKeyFigures(said)) {
     const end = ps.words[fig.last]?.endFrame ?? ps.durationInFrames - 1;
-    if (!bigFigure(end + fps)) issues.push({ level: 'error', code: 'FIGURE_SMALL', where, message: `The narration says "${fig.text}", but that figure is not on screen in big type a second later.`, fix: `Add a \`text\` element with style "headline" showing the figure in digits (for example "$22,200 per million"), shown on a cue placed just before it is said, and keep it up for at least 2 s. Labelled \`bars\` also count. A chip or note is too small for a key number.` });
+    if (!bigFigure(end + fps)) issues.push({ level: 'error', code: 'FIGURE_SMALL', where, scene: sc.id, message: `The narration says "${fig.text}", but that figure is not on screen in big type a second later.`, fix: `Add a \`text\` element with style "headline" showing the figure in digits (for example "$22,200 per million"), shown on a cue placed just before it is said, and keep it up for at least 2 s. Labelled \`bars\` also count. A chip or note is too small for a key number.`, data: { first: fig.first, last: fig.last, text: fig.text } });
   }
 
   // Something said to travel ("tickets go into the queue, which triggers the function") must be seen travelling the
@@ -465,12 +507,22 @@ function sceneChecks(sc: Extract<VideoSpec['scenes'][number], { kind: 'board' }>
       for (const el of ps.elements) if (st.els[el.id]?.visible) for (const w of screenWords(effectiveSpec(el, st.els[el.id]))) onScreen.add(w);
       // Names: acronyms (SQS), mixed case (AppConfig) or a capital mid-sentence (a Lambda function); not a sentence's first word.
       const named = said.slice(mv.first + 1, mv.last + 1).flatMap((t, k) => {
-        const w = t.display.replace(/[^\p{L}\p{N}]/gu, '');
+        // "Google's", "AWS’s": the possessive is not part of the name. Preserve internal hyphens/slashes so
+        // screenWords("Transfer-Encoding") matches a box labelled "Transfer-Encoding" (not just "TransferEncoding").
+        const raw = t.display.replace(/['’]s\b/u, '').replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+        const w = raw.replace(/[^\p{L}\p{N}]/gu, '');
         const prev = said[mv.first + k].display;
         const name = /^\p{Lu}{2,}\d*$/u.test(w) || /^\p{Lu}\p{Ll}+\p{Lu}/u.test(w) || (/^\p{Lu}\p{Ll}/u.test(w) && !/[,.:;!?—–"“]$/.test(prev));
-        return name && w.length >= 3 ? [w] : [];
+        // A vendor prefix ("Amazon Timestream", "Microsoft Foundry") is not a box name; the product word after it is checked.
+        return name && w.length >= 3 && !VENDOR_WORDS.has(w.toLowerCase()) ? [{ raw, w }] : [];
       });
-      const missing = [...new Set(named)].filter((w) => ![...screenWords({ text: w })].some((k) => onScreen.has(k)));
+      const seenMissing = new Set<string>();
+      const missing: string[] = [];
+      for (const { raw, w } of named) {
+        if (seenMissing.has(raw)) continue;
+        const keys = [...screenWords({ text: raw }), ...screenWords({ text: w })];
+        if (!keys.some((k) => onScreen.has(k))) { seenMissing.add(raw); missing.push(raw); }
+      }
       if (missing.length) issues.push({ level: 'error', code: 'NAME_UNSEEN', where, message: `The narration names ${missing.map((m) => `"${m}"`).join(', ')} while describing the route, but no box on screen is labelled with ${missing.length > 1 ? 'those names' : 'that name'}.`, fix: 'Label the boxes with the names the narrator uses (an "SQS queue" box, a "Lambda" box with its real icon), shown by the time they are said.' });
     }
   }

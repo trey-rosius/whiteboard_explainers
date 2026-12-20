@@ -31,6 +31,25 @@ board.steps.push({ at: 'cost', do: 'show', targets: ['cost-big'] });
 board.steps = board.steps.map((s: any) => (s.do === 'flow' ? { ...s, path: ['in', 'qf'] } : s));
 const after = validate(fixed).errors.map((e) => e.code);
 assert.deepEqual(after.filter((c) => ['FIGURE_SMALL', 'MOVEMENT_FAINT', 'MOVEMENT_STILL', 'NAME_UNSEEN'].includes(c)), [], `fixed scene passes (got ${after.join(', ')})`);
+// A vendor prefix is not a box name: "Amazon SQS queue" said aloud, "SQS queue" on the box, still passes.
+const vendor = structuredClone(fixed);
+const vb = vendor.scenes.find((s: any) => s.id === 'route');
+vb.narration = vb.narration.replace('an SQS queue', 'an Amazon SQS queue').replace('a Lambda function', 'an AWS Lambda function');
+assert.ok(!validate(vendor).errors.some((e) => e.code === 'NAME_UNSEEN'), 'vendor words are not required on the box');
+// A possessive vendor ("Google's", "Amazon’s") is still a vendor word, not a box name like "Googles".
+const poss = structuredClone(fixed);
+const pb = poss.scenes.find((s: any) => s.id === 'route');
+pb.narration = pb.narration.replace('an SQS queue', "Amazon's SQS queue").replace('a Lambda function', 'Google’s Lambda function');
+assert.ok(!validate(poss).errors.some((e) => e.code === 'NAME_UNSEEN'), `possessive vendor words pass (got ${validate(poss).errors.map((e) => e.message).join(' | ')})`);
+// Hyphenated technical names ("Transfer-Encoding") match a box labelled "Transfer-Encoding" (not just "TransferEncoding").
+const hyph = structuredClone(fixed);
+const hb = hyph.scenes.find((s: any) => s.id === 'route');
+hb.narration = hb.narration.replace('an SQS queue', 'a Transfer-Encoding proxy');
+hb.elements.find((e: any) => e.id === 'q').label = 'Transfer-Encoding';
+assert.ok(!validate(hyph).errors.some((e) => e.code === 'NAME_UNSEEN'), `hyphenated names match hyphenated boxes (got ${validate(hyph).errors.map((e) => e.message).join(' | ')})`);
+// "Flow" as a noun (water flow, flow rate) is not something travelling across the screen.
+assert.deepEqual(moves('Normal flow sits around 1.2 litres per minute; the leak night reads 4.8.'), []);
+assert.equal(moves('Water flows into the tank.').length, 1);
 console.log('emphasis: ok');
 
 import { formatValue } from '../engine/number-format';
