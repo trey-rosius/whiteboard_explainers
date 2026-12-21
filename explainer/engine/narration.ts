@@ -282,44 +282,288 @@ export interface RestartEdit {
  * Finds false starts: words heard but not needed by the script, which the speaker then re-reads. Anything extra that is
  * NOT re-read (an ad-lib, "um", a number transcribed as digits) stays, because cutting it would damage a good reading.
  */
-export function findRestarts(tokens: Token[], transcript: TranscriptWord[], durationSec: number): RestartEdit {
-  const { script, heard, match, like } = matchTranscript(tokens, transcript);
-  const scriptAt = new Map<number, number>();
-  match.forEach((j, i) => { if (j >= 0) scriptAt.set(j, i); });
-  const reread = (w: string, from: number, to: number) => script.slice(from, to).some((_, k) => like(from + k, w) >= 0.65);
+/** Short words every sentence shares; on their own they say nothing about whether a sentence was read twice. */
+const FUNCTION_WORDS = new Set(['the', 'a', 'an', 'to', 'of', 'and', 'or', 'in', 'on', 'at', 'for', 'is', 'are', 'was', 'were', 'has', 'have', 'had', 'it', 'its', 'that', 'this', 'which', 'who', 'where', 'when', 'what', 'with', 'by', 'as', 'be', 'so', 'but', 'from', 'we', 'you', 'they', 'he', 'she', 'i', 'um', 'uh']);
+
+/**
+ * The script's last words when the recording stops before them (the take was cut off, not misread): a retake is needed,
+ * because the video would end the scene mid-sentence. Returns the missing ending, or null when the take reaches it.
+ */
+export function missingEnding(tokens: Token[], transcript: TranscriptWord[], minWords = 4): string | null {
+  const { match } = matchTranscript(tokens, transcript);
+  let k = tokens.length;
+  while (k > 0 && match[k - 1] < 0) k--;
+  const tail = tokens.slice(k);
+  return tail.filter((t) => norm(t.spoken)).length >= minWords ? tail.map((t) => t.display).join(' ') : null;
+}
+
+/**
+ * Stumbles the transcriber never wrote down: "The re… withdrawal" can come back as just "The" (stretched over the
+ * stumble) and then "withdrawal", so no extra word exists to cut. The audio shows it: inside a sentence, a pause where
+ * speech rises again after the last heard word's syllable has died down, and stays loud past that word's end. A word
+ * that simply fades out (a transcriber cutting its ending short) never rises again, so it is left alone.
+ * Returns cuts from the dip before the stumble to just before the next heard word.
+ */
+export function findUnheardStumbles(
+  tokens: Token[], heard: TranscriptWord[], scriptAt: Map<number, number>, audio: { samples: Int16Array; rate: number }, skip: Set<number>,
+): RestartCut[] {
+  const { samples, rate } = audio;
+  const STEP = 0.02;
+  const frame = Math.max(1, Math.round(rate * STEP));
+  const frames = Math.floor(samples.length / frame);
+  const level = new Float64Array(frames);
+  for (let f = 0; f < frames; f++) {
+    let e = 0;
+    for (let i = f * frame; i < (f + 1) * frame; i++) e += samples[i] * samples[i];
+    level[f] = Math.sqrt(e / frame);
+  }
+  const at = (t: number) => Math.max(0, Math.min(frames - 1, Math.floor(t / STEP)));
+  // Typical loudness of speech in this take, from frames inside heard words.
+  const inWords: number[] = [];
+  for (const w of heard) for (let f = at(w.start); f <= at(w.end) && f < frames; f++) inWords.push(level[f]);
+  if (inWords.length < 10) return [];
+  inWords.sort((a, b) => a - b);
+  const speech = inWords[Math.floor(inWords.length / 2)];
+  const loud = speech * 0.3, quiet = speech * 0.12;
 
   const cuts: RestartCut[] = [];
+  for (let j = 0; j + 1 < heard.length; j++) {
+    if (skip.has(j) || skip.has(j + 1)) continue;
+    const a = heard[j], b = heard[j + 1];
+    const token = tokens[scriptAt.get(j) ?? -1];
+    // Between sentences a pause (and a breath) is normal; only a pause inside a sentence is suspect.
+    if (!token || /[.!?:;]["'”)]*$/.test(token.spoken)) continue;
+    if (b.start - a.end < 0.3) continue;
+    // Where the next word really begins (transcribed starts can be late): walk back through its sound, across the short
+    // dips inside a word ("Post·gres"), until a real silence. A stumble is always followed by such a silence.
+    let onset = at(b.start), still = 0;
+    for (let f = onset - 1; f > at(a.end) && still < 8; f--) {
+      if (level[f] > quiet) { onset = f; still = 0; } else still++;
+    }
+    // Loud speech after the heard word ended and before the next one began.
+    let voiced = 0, peak = 0, peakAt = -1;
+    for (let f = at(a.end) + 1; f < onset; f++) {
+      if (level[f] > loud) voiced++;
+      if (level[f] > peak) { peak = level[f]; peakAt = f; }
+    }
+    if (voiced * STEP < 0.12 || peakAt < 0) continue;
+    // It must rise again: a clear dip between the heard word's start and the stumble's loudest point.
+    let dip = Infinity, dipAt = -1;
+    for (let f = at(a.start + 0.06); f < peakAt; f++) if (level[f] < dip) { dip = level[f]; dipAt = f; }
+    if (dipAt < 0 || dip > peak * 0.4) continue;
+    const from = Math.max(a.start + 0.06, dipAt * STEP);
+    const to = Math.max(from, onset * STEP - 0.08);
+    if (to - from >= 0.15) cuts.push({ from, to, said: `(unclear) between "${a.text}" and "${b.text}"` });
+  }
+  return cuts;
+}
+
+export function findRestarts(tokens: Token[], transcript: TranscriptWord[], durationSec: number, audio?: { samples: Int16Array; rate: number }): RestartEdit {
+  const scriptNorm = tokens.map((t) => norm(t.spoken));
+  const rawHeard = transcript.map((w) => ({ ...w, n: norm(w.text) })).filter((w) => w.n);
+  // Two heard words are "the same word said again" only on a close match: short words must be identical ("2nd" is not
+  // "and", though one letter apart), longer ones nearly so, a cut-off word may be the start of the full one
+  // ("develop" → "development"), and numbers match by value.
+  const same = (a: string | undefined, b: string | undefined) => {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    const va = numberValue(a), vb = numberValue(b);
+    if (va !== null && va === vb) return true;
+    if (Math.min(a.length, b.length) >= 4 && (b.startsWith(a) || a.startsWith(b))) return true;
+    return a.length >= 5 && b.length >= 5 && similar(a, b) >= 0.8;
+  };
+  const meaningfulWord = (n: string) => !FUNCTION_WORDS.has(n) && n.length > 1;
+  const lcsCount = (mine: string[], theirs: string[]) => {
+    const t = Array.from({ length: mine.length + 1 }, () => new Array<number>(theirs.length + 1).fill(0));
+    for (let x = 1; x <= mine.length; x++) {
+      for (let y = 1; y <= theirs.length; y++) {
+        t[x][y] = same(mine[x - 1], theirs[y - 1]) ? t[x - 1][y - 1] + 1 : Math.max(t[x - 1][y], t[x][y - 1]);
+      }
+    }
+    return t[mine.length][theirs.length];
+  };
+  /** Guard: never cut a phrase that genuinely appears twice in the script itself. */
+  const scriptRepeatsPhrase = (words: string[]) => {
+    const sig = words.filter(meaningfulWord);
+    if (sig.length < 2) return false;
+    let hits = 0;
+    for (let i = 0; i + 1 < scriptNorm.length; i++) {
+      if (same(scriptNorm[i], sig[0])) {
+        let j = i + 1, k = 1;
+        while (j < scriptNorm.length && j < i + words.length + 4 && k < sig.length) {
+          if (same(scriptNorm[j], sig[k])) k++;
+          j++;
+        }
+        if (k === sig.length) { hits++; i = j - 1; if (hits >= 2) return true; }
+      }
+    }
+    return false;
+  };
+
+  // Pass 1 (Transcript-first, right-to-left): collapse direct false starts BEFORE alignment can scatter matches across
+  // attempts (e.g. "Each CI job requests a fresh token valid for only | Each CI job requests a fresh token value for only
+  // a few minutes", or 4 chained restarts of "HashiCorp found no evidence..."). Scanning right-to-left keeps the speaker's
+  // LAST (complete) reading intact and collapses every truncated earlier attempt against it.
   const cutWords = new Set<number>();
+  const active: number[] = rawHeard.map((_, i) => i);
+  const isDirectRestart = (ai: number, ki: number) => {
+    const len = ki - ai;
+    if (len < 2 || len > 35 || ki >= active.length) return false;
+    const mine = active.slice(ai, ki).map((idx) => rawHeard[idx].n);
+    const theirs = active.slice(ki, Math.min(active.length, ki + len + 4)).map((idx) => rawHeard[idx].n);
+    if (!theirs.length || !mine.some(meaningfulWord)) return false;
+
+    const firstExact = same(mine[0], theirs[0]);
+    // Allow a variably-transcribed proper noun at the start ("Hajkop found" → "Hashikov found") when word 2 is an exact meaningful match.
+    const firstFuzzyAnchored = !firstExact && len >= 2 && theirs.length >= 2 && meaningfulWord(mine[1]) && same(mine[1], theirs[1]) && similar(mine[0], theirs[0]) >= 0.4;
+    if (!firstExact && !firstFuzzyAnchored) return false;
+
+    // Never start a cut in the middle of a repeated phrase: if the word right before `ai` also matches the word right
+    // before `ki` (or is a fuzzy variant preceded by a match, like "The lock" / "The log"), wait for the real start.
+    const prevA = ai > 0 ? rawHeard[active[ai - 1]].n : undefined;
+    const prevK = ki > 0 ? rawHeard[active[ki - 1]].n : undefined;
+    if (prevA && prevK && same(prevA, prevK)) return false;
+    const prev2A = ai > 1 ? rawHeard[active[ai - 2]].n : undefined;
+    const prev2K = ki > 1 ? rawHeard[active[ki - 2]].n : undefined;
+    if (prevA && prevK && prev2A && prev2K && same(prev2A, prev2K) && (similar(prevA, prevK) >= 0.4 || (!meaningfulWord(prevA) && !meaningfulWord(prevK)))) return false;
+
+    if (len === 2) {
+      if (theirs.length < 2) return false;
+      const secondOk = same(mine[1], theirs[1]) || (meaningfulWord(mine[0]) && similar(mine[1], theirs[1]) >= 0.6);
+      return secondOk && !scriptRepeatsPhrase(mine);
+    }
+
+    // If word 0 is a function word ("The", "A", "In"), require word 1 or 2 to also anchor the restart so two unrelated
+    // sentences starting with "The" are never merged.
+    if (firstExact && !meaningfulWord(mine[0])) {
+      const anchored = same(mine[1], theirs[1]) || (theirs.length > 2 && same(mine[2], theirs[2])) || (mine.length > 1 && theirs.length > 1 && similar(mine[1], theirs[1]) >= 0.5 && (theirs.length > 2 && same(mine[2], theirs[2])));
+      if (!anchored) return false;
+    }
+
+    const shared = lcsCount(mine, theirs) + (firstFuzzyAnchored ? 1 : 0);
+    const minRatio = len >= 6 ? 0.45 : 0.55;
+    if (shared < 2 || shared < Math.ceil(len * minRatio) || scriptRepeatsPhrase(mine)) return false;
+
+    // Parallel-clause guard: a long span ("team which is the offensive team and a blue" before
+    // "team which is the defensive team") can match 4+ function words + one repeated noun ("team").
+    // Require at least 2 distinct meaningful words in common for spans >= 5 words, and never cut
+    // a span that drops meaningful script words ("blue", "offense") that do NOT appear in `theirs`.
+    const mineMeaningful = [...new Set(mine.filter(meaningfulWord))];
+    const theirsMeaningful = theirs.filter(meaningfulWord);
+    if (len >= 5) {
+      const distinctShared = mineMeaningful.filter((m) => theirsMeaningful.some((t) => same(m, t))).length + (firstFuzzyAnchored ? 1 : 0);
+      if (distinctShared < 2) return false;
+    }
+    const droppedScriptContent = mineMeaningful.filter(
+      (m) => scriptNorm.some((s) => same(m, s)) && !theirsMeaningful.some((t) => same(m, t) || similar(m, t) >= 0.5),
+    );
+    if (droppedScriptContent.length >= 1) return false;
+    return true;
+  };
+
+  for (let ki = active.length - 1; ki >= 2; ki--) {
+    // Prefer the longest valid false-start span ending right at `ki`
+    let bestAi = -1;
+    const minAi = Math.max(0, ki - 35);
+    for (let ai = minAi; ai <= ki - 2; ai++) {
+      if (isDirectRestart(ai, ki)) { bestAi = ai; break; }
+    }
+    if (bestAi >= 0) {
+      for (let x = bestAi; x < ki; x++) cutWords.add(active[x]);
+      active.splice(bestAi, ki - bestAi);
+      // Re-anchor `ki` at the start of the surviving final reading so chained restarts collapse into it cleanly
+      ki = bestAi + 1;
+    }
+  }
+
+  // Pass 2: align the surviving transcript to the script, then catch any remaining single-word stutters or partial repeats.
+  const survivingTranscript = rawHeard.filter((_, i) => !cutWords.has(i));
+  const survivingIdx = rawHeard.map((_, i) => i).filter((i) => !cutWords.has(i));
+  const { script, heard, match } = matchTranscript(tokens, survivingTranscript);
+  const scriptAt = new Map<number, number>();
+  match.forEach((j, i) => { if (j >= 0) scriptAt.set(j, i); });
+
+  const sameRun = (from: number, at: number, max: number) => {
+    let k = 0;
+    while (k < max && at + k < heard.length && same(heard[from + k].n, heard[at + k].n)) k++;
+    return k;
+  };
+  const isRepeat = (from: number, length: number, at: number) => {
+    if (at >= heard.length || !same(heard[from].n, heard[at].n)) return false;
+    const mine = heard.slice(from, from + length).map((w) => w.n);
+    if (length === 1) return meaningfulWord(mine[0]);
+    if (!meaningfulWord(mine[0]) && !same(mine[1], heard[at + 1]?.n)) return false;
+    const theirs = heard.slice(at, at + length + 2).map((w) => w.n);
+    const shared = lcsCount(mine, theirs);
+    if (shared < 2 || shared < Math.ceil(mine.length * 0.4) || !mine.some(meaningfulWord)) return false;
+    if (length >= 4 && sameRun(from, at, 2) < 2) {
+      const mineM = [...new Set(mine.filter(meaningfulWord))];
+      const theirsM = theirs.filter(meaningfulWord);
+      const distinctShared = mineM.filter((m) => theirsM.some((t) => same(m, t))).length;
+      if (distinctShared < 2) return false;
+    }
+    return true;
+  };
+
   for (let j = 0; j < heard.length;) {
     if (scriptAt.has(j)) { j++; continue; }
     let e = j;
     while (e < heard.length && !scriptAt.has(e)) e++;
-    // A run with nothing after it has no second reading to keep.
+    const prevAt = j > 0 ? scriptAt.get(j - 1) ?? -1 : -1;
+    const next = e < heard.length ? scriptAt.get(e)! : script.length;
+    const misheard = script.slice(prevAt + 1, next).some((w) => w);
+    let start = -1;
     if (e < heard.length) {
-      const run = heard.slice(j, e);
-      const next = scriptAt.get(e)!;
-      const startsTheReread = run.slice(0, 2).some((w) => reread(w.n, next, next + 2));
-      const mostlyReread = run.filter((w) => reread(w.n, next, next + run.length + 3)).length / run.length >= 0.5;
-      if (startsTheReread || mostlyReread) {
-        const prev = j > 0 ? heard[j - 1] : null;
-        // Leave a natural gap: a little longer where the script has a sentence break.
-        const prevToken = prev ? tokens[scriptAt.get(j - 1) ?? -1] : undefined;
-        const pad = prevToken && /[.!?]["'”)]*$/.test(prevToken.spoken) ? 0.2 : 0.08;
-        const from = prev ? Math.min(prev.end + pad, run[0].start) : 0;
-        const to = Math.max(heard[e].start - pad, run[run.length - 1].end);
-        if (to > from) {
-          cuts.push({ from, to, said: run.map((w) => w.text).join(' ') });
-          for (let k = j; k < e; k++) cutWords.add(k);
-        }
-      }
+      for (let p = misheard ? j + 1 : j; p < e && start < 0; p++) if (isRepeat(p, e - p, e)) start = p;
+    }
+    if (!misheard && start < 0 && j > 0) {
+      const len = e - j;
+      for (let s = Math.max(0, j - len - 2); s < j && start < 0; s++) if (sameRun(j, s, len) >= Math.min(len, 3) && sameRun(j, s, len) >= 2 && isRepeat(j, len, s)) start = j;
+    }
+    if (start >= 0) {
+      for (let k = start; k < e; k++) cutWords.add(survivingIdx[k]);
     }
     j = e;
+  }
+
+  // Build final scriptAt map in original `rawHeard` index space for sentence-break padding & unheard-stumble detection.
+  const origScriptAt = new Map<number, number>();
+  scriptAt.forEach((tokIdx, sIdx) => {
+    const oIdx = survivingIdx[sIdx];
+    if (!cutWords.has(oIdx)) origScriptAt.set(oIdx, tokIdx);
+  });
+
+  // Merge contiguous cut word runs into clean time cuts.
+  const cuts: RestartCut[] = [];
+  for (let i = 0; i < rawHeard.length;) {
+    if (!cutWords.has(i)) { i++; continue; }
+    let e = i;
+    while (e < rawHeard.length && cutWords.has(e)) e++;
+    const run = rawHeard.slice(i, e);
+    const prev = i > 0 ? rawHeard[i - 1] : null;
+    const prevToken = prev ? tokens[origScriptAt.get(i - 1) ?? -1] : undefined;
+    const pad = prevToken && /[.!?]["'”)]*$/.test(prevToken.spoken) ? 0.2 : 0.08;
+    const from = prev ? Math.min(prev.end + pad, run[0].start) : 0;
+    const to = e < rawHeard.length ? Math.max(rawHeard[e].start - pad, run[run.length - 1].end) : run[run.length - 1].end;
+    if (to > from) {
+      cuts.push({ from, to, said: run.map((w) => w.text).join(' ') });
+    }
+    i = e;
+  }
+
+  if (audio) {
+    for (const c of findUnheardStumbles(tokens, rawHeard, origScriptAt, audio, cutWords)) {
+      if (cuts.some((x) => c.from < x.to && x.from < c.to)) continue;
+      cuts.push(c);
+      rawHeard.forEach((w, k) => { if (!cutWords.has(k) && w.start < c.from && w.end > c.from) rawHeard[k] = { ...w, end: c.from }; });
+    }
+    cuts.sort((x, y) => x.from - y.from);
   }
 
   const removedBefore = (t: number) => cuts.reduce((sum, c) => sum + (c.to <= t ? c.to - c.from : 0), 0);
   return {
     cuts,
-    transcript: heard.filter((_, j) => !cutWords.has(j)).map((w) => { const d = removedBefore(w.start); return { text: w.text, start: w.start - d, end: w.end - d }; }),
+    transcript: rawHeard.filter((_, j) => !cutWords.has(j)).map((w) => { const d = removedBefore(w.start); return { text: w.text, start: w.start - d, end: w.end - d }; }),
     durationSec: durationSec - cuts.reduce((sum, c) => sum + (c.to - c.from), 0),
   };
 }

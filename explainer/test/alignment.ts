@@ -2,7 +2,7 @@
  * Accuracy of transcript alignment. Offline cases always run; with ELEVENLABS_API_KEY (--env-file=.env) it also
  * measures Scribe-based timings against ElevenLabs' exact character timings for the same generated speech.
  */
-import { alignFromChars, alignTranscript, cutWav, findRestarts, parseNarration, wavDuration, type TranscriptWord } from '../engine/narration';
+import { alignFromChars, alignTranscript, cutWav, findRestarts, missingEnding, parseNarration, wavDuration, type TranscriptWord } from '../engine/narration';
 
 let fails = 0;
 const ok = (c: unknown, l: string, x = '') => { console.log(`${c ? '✔' : '✖'} ${l}${x ? ` — ${x}` : ''}`); if (!c) fails++; };
@@ -60,6 +60,53 @@ ok(secsAlign.coverage === 1, 'number words vs digits: every word matched', secsA
 const retimed = findRestarts(LINE.tokens, fake(`Most teems fell. ${clean}`), 20);
 ok(monotonic(retimed.transcript) && retimed.transcript[0].start < 0.3 && retimed.durationSec < 20, 'later words move earlier by the amount removed', `first word at ${retimed.transcript[0].start.toFixed(2)}s, ${retimed.durationSec.toFixed(2)}s long`);
 
+// Never cut words the speaker didn't repeat. Both cases come from a real take that lost good audio.
+const SEC = parseNarration('On results morning, her page arrives in under a second, and the results computer is never touched.');
+const sec = findRestarts(SEC.tokens, fake('On results morning, her pitch arrives in under 1 2nd. And the resource computer is never touched.'), 10);
+ok(sec.cuts.length === 0, 'a misheard word ("a second" → "1 2nd", one letter from "and") is not a restart', sec.cuts.map((c) => c.said).join(' | '));
+const CLOUDS = parseNarration('On AWS, this uses Lambda, S3 and CloudFront. On Azure, it uses Functions, Blob Storage and Front Door.');
+const clouds = findRestarts(CLOUDS.tokens, fake('On AWS this uses a lambda function An S3 bucket and cloud front service. On Azure, it uses Functions, Blob Storage and Front Door.'), 12);
+ok(clouds.cuts.length === 0, 'an ad-lib is kept even when the script uses the same word later ("function" … "Functions")', clouds.cuts.map((c) => c.said).join(' | '));
+
+const CDC = parseNarration('July 2026: change alerts. A new order arrives, and Aurora DSQL tells other systems straight away.');
+const cdc = findRestarts(CDC.tokens, fake('In July of 2026 change alerts were introduced A new order arrives and Aurora\'s descend A new order arrives and Aurora DSQL tells other systems straight away.'), 14);
+ok(cdc.cuts.length === 1 && cdc.cuts[0].said.startsWith('A new order'), 'only the repeated words go; the ad-lib before them stays ("were introduced")', cdc.cuts.map((c) => c.said).join(' | '));
+const VMS = parseNarration('Several AI coding tools now use MicroVMs. AWS documented a setup for Claude Managed Agents on June 22, 2026.');
+const vms = findRestarts(VMS.tokens, fake('Several AI coding tools now use micro-virtual machines AWS documented the setup for Cloud managed agents on June 2022 AWS documented a setup for Claude managed agents on June 22, 2026.'), 16);
+ok(vms.cuts.length === 1 && vms.cuts[0].said.startsWith('AWS') && said(vms).includes('micro-virtual machines'), 'a misheard term stays; the false start after it goes', vms.cuts.map((c) => c.said).join(' | '));
+const VM = parseNarration('It checks the signature, then calls RunMicroVM, spinning up a fresh Firecracker VM.');
+ok(findRestarts(VM.tokens, fake('It checks the signature then calls run micro virtual machine Spinning up a fresh firecracker virtual machine'), 10).cuts.length === 0, 'a name transcribed as several words is not a restart');
+
+// Stumbles the transcriber never wrote down are found in the audio. Each word is a loud burst (with a dip between
+// syllables) at the times the transcript gives, except where a case adds or moves sound on purpose.
+const SR = 16000;
+const take = (bursts: Array<[number, number]>, seconds: number) => {
+  const s = new Int16Array(Math.round(seconds * SR));
+  for (const [a, z] of bursts) for (let i = Math.round(a * SR); i < Math.round(z * SR) && i < s.length; i++) s[i] = Math.round(8000 * Math.sin(i * 0.2));
+  return { samples: s, rate: SR };
+};
+const timed = (words: Array<[string, number, number]>): TranscriptWord[] => words.map(([text, start, end]) => ({ text, start, end }));
+const WD = parseNarration('The withdrawal is blocked and the balance stays untouched.');
+// Recorded: "The re… [pause] withdrawal is blocked…". Transcribed: "The" stretched over the stumble, then "withdrawal".
+const wdHeard = timed([['The', 1.0, 1.3], ['withdrawal', 2.2, 2.7], ['is', 2.75, 2.9], ['blocked', 2.95, 3.4], ['and', 3.5, 3.6], ['the', 3.65, 3.75], ['balance', 3.8, 4.3], ['stays', 4.35, 4.7], ['untouched.', 4.75, 5.4]]);
+const wdAudio = take([[1.0, 1.16], [1.22, 1.5], ...wdHeard.slice(1).map((w): [number, number] => [w.start - 0.08, w.end])], 6);
+const stumble = findRestarts(WD.tokens, wdHeard, 6, wdAudio);
+const sc = stumble.cuts[0];
+ok(stumble.cuts.length === 1 && sc.from > 1.1 && sc.from < 1.25 && sc.to > 1.9 && sc.to < 2.15 && said(stumble) === WD.spokenText,
+  'stumble folded into the word before it: cut from the dip to the next word', sc ? `${sc.from.toFixed(2)}–${sc.to.toFixed(2)}` : 'no cut');
+ok(findRestarts(WD.tokens, wdHeard, 6).cuts.length === 0, 'without audio the transcript alone cannot see it (the old behaviour)');
+// A word whose ending the transcriber cut short just fades: no new rise, nothing cut.
+const fade = take(wdHeard.map((_, i): [number, number] => (i === 0 ? [1.0, 1.45] : [wdHeard[i].start, wdHeard[i].end])), 6);
+ok(findRestarts(WD.tokens, wdHeard, 6, fade).cuts.length === 0, 'a word that simply runs past its transcribed end is kept');
+// "Real Postgres" heard as "real progress" with a late start: the sound before it is the word's first syllable.
+const PG = parseNarration('No servers. Real Postgres.');
+const pgHeard = timed([['No', 0.2, 0.4], ['servers', 0.45, 1.0], ['Real', 1.4, 1.8], ['progress.', 2.4, 2.9]]);
+const pgAudio = take([[0.2, 0.4], [0.45, 1.0], [1.4, 1.6], [1.64, 1.8], [2.0, 2.2], [2.26, 2.9]], 3.5);
+ok(findRestarts(PG.tokens, pgHeard, 3.5, pgAudio).cuts.length === 0, 'a late transcribed start is not a stumble: the next word keeps its first syllable');
+// Pauses between sentences are normal, even with a sound in them.
+const breath = findRestarts(PG.tokens, pgHeard, 3.5, take([[0.2, 0.4], [0.45, 0.8], [0.86, 1.0], [1.1, 1.2], [1.4, 1.6], [1.64, 1.8], [2.4, 2.9]], 3.5));
+ok(breath.cuts.length === 0, 'a sound between sentences is not cut');
+
 // Cutting the audio itself: a 2 s tone with the middle second removed.
 const RATE = 44100;
 const tone = new Uint8Array(44 + RATE * 4);
@@ -95,5 +142,32 @@ if (key) {
   console.log(`  real audio: coverage ${a.coverage.toFixed(2)} · median error ${(p50 * 1000).toFixed(0)} ms · p95 ${(p95 * 1000).toFixed(0)} ms · max ${(max * 1000).toFixed(0)} ms · missing: ${a.missing.join(' ')}`);
   ok(p95 < 0.25, 'real speech: 95% of words within 250 ms of exact timings');
 }
+// A misheard product name must not be cut as a re-read just because "the" matches the next sentence's "The".
+const IOT = parseNarration('On AWS, the sensor sends each reading to IoT Core. The Rules Engine checks it and triggers Lambda.');
+const misheard = findRestarts(IOT.tokens, fake('On AWS the sensor sends each reading to the Iotic core. The rooms engine checks it and triggers a lambda.'), 10);
+ok(misheard.cuts.length === 0, 'misheard term after "the": nothing cut', JSON.stringify(misheard.cuts.map((c) => c.said)));
+const realRestart = findRestarts(IOT.tokens, fake('On AWS the sensor sends each reading. On AWS the sensor sends each reading to IoT Core. The Rules Engine checks it and triggers Lambda.'), 12);
+ok(realRestart.cuts.length === 1, 'a real re-read is still cut', JSON.stringify(realRestart.cuts.map((c) => c.said)));
+// A take that stops before the scene's last words needs a retake; a misheard last word does not.
+const KENYA = parseNarration('After 7 months, time in range rose to 90.9%, and time too cold fell to 1.5%.');
+ok(missingEnding(KENYA.tokens, fake('After 7 months time in range rule')) !== null, 'cut-off ending detected', String(missingEnding(KENYA.tokens, fake('After 7 months time in range rule'))));
+ok(missingEnding(KENYA.tokens, fake('After 7 months time in range rose to 90.9% and time too cold fell to 1.5% sir')) === null, 'complete take: no missing ending');
+ok(missingEnding(IOT.tokens, fake('On AWS the sensor sends each reading to the Iotic core. The rooms engine checks it and triggers a lander.')) === null, 'one misheard last word is not a cut-off');
+// Real recordings from ex-mxlogvjo-us9u: Transcribe spelling drift across restarts ("valid"→"value", "lock"→"log", "Hajkop"→"Hashikop"→"Hashikov").
+const RC = parseNarration('The fix is short-lived OIDC identity. Each CI job requests a fresh token valid for only a few minutes, scoped to exactly one role.', { OIDC: 'open ID connect' });
+const rc = findRestarts(RC.tokens, fake('The fix is short-lived open ID connect identity Each CI job requests a fresh token valid for only Each CI job requests a fresh token value for only a few minutes scope to exactly one rule'), 20);
+ok(rc.cuts.length === 1 && rc.cuts[0].said === 'Each CI job requests a fresh token valid for only' && said(rc) === 'The fix is short-lived open ID connect identity Each CI job requests a fresh token value for only a few minutes scope to exactly one rule', 're-read with misheard word in second take: first attempt cut whole', rc.cuts.map((c) => c.said).join(' | '));
+const HCP = parseNarration('State files hold cloud keys. HashiCorp found no evidence any published release was modified.');
+const hcp = findRestarts(HCP.tokens, fake('State files hold cloud keys Hajkop found Hashikop found no evidence any published release was modified Hashikop found no evidence any published release was for Hashikov found no evidence Hashikov found no evidence any published release was modified'), 30);
+ok(hcp.cuts.length === 1 && said(hcp) === 'State files hold cloud keys Hashikov found no evidence any published release was modified', '4 chained restarts with variably-transcribed proper noun collapse into one cut', hcp.cuts.map((c) => c.said).join(' | '));
+const MIT = parseNarration('This stops a poisoned version from silently landing. The lock file pins the exact hash.');
+const mit = findRestarts(MIT.tokens, fake('This stops a poisoned version from silently landing The lock file pins the The log file pins the exact hash'), 18);
+ok(mit.cuts.length === 1 && mit.cuts[0].said === 'The lock file pins the' && said(mit) === 'This stops a poisoned version from silently landing The log file pins the exact hash', 'short phrase re-read cuts whole first attempt (no mid-phrase splice)', mit.cuts.map((c) => c.said).join(' | '));
+// Parallel contrasting clauses ("a red team, which is the offensive team, and a blue team, which is the defensive team")
+// share function words + one repeated noun ("team") and must NEVER be mistaken for a false-start re-read.
+const PURPLE = parseNarration('A Purple Team lifecycle is a continuous, collaborative loop where Red Team (offense) and Blue Team (defense) work together openly instead of running isolated, one-off penetration tests and "throwing a PDF report over the wall."');
+const purple = findRestarts(PURPLE.tokens, fake('A purple team life cycle is a continuous collaborative loop where a red team, which is the offensive team, and a blue team, which is the defensive team, work together openly instead of running isolated one-off penetration tests and just submitting a PDF report.'), 16);
+ok(purple.cuts.length === 0, 'parallel contrasting clauses (red/offensive vs blue/defensive): nothing cut', JSON.stringify(purple.cuts.map((c) => c.said)));
+
 console.log(fails ? `\n✖ ${fails} failed` : '\n✔ alignment checks passed');
 process.exit(fails ? 1 : 0);
