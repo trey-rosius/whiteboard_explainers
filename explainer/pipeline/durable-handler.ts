@@ -64,7 +64,7 @@ import STORY_DESIGNED_EXAMPLE from '../examples/story-designed.json';
 import STORY_SPORTS_EXAMPLE from '../examples/story-sports.json';
 import { FACT_CHECK_SYSTEM, NUMBER_AUDIT, asList, auditProblems, shownOnScreen } from './fact-check';
 import { fixedScriptRule, scriptDrift, scriptWords } from './fixed-script';
-import { captureProofs, cleanProofSources, keepGivenQuotes, imageSize, proofIds, proofRule, specSources, type CaptureResult, type ProofDoc, type ProofSourceInput } from './proof';
+import { autoProofSourcesFromResearch, captureProofs, cleanProofSources, keepGivenQuotes, imageSize, proofIds, proofRule, specSources, type CaptureResult, type ProofDoc, type ProofSourceInput } from './proof';
 import { InvokeCommand, LambdaClient } from '@aws-sdk/client-lambda';
 import { keepNamesRule, missingNames, storyRules, PLAIN_AUDIT, PLAIN_CHECK_SYSTEM, PLAIN_REWRITE, PLAIN_REWRITE_FROM, plainProblems, plainRewriteFor, requiredNames } from './plain-check';
 
@@ -400,8 +400,8 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
   const story = input.story;
   /** Story mode: the owner's pictures after the analysis step (set once that step has run; replays restore it from the step result). */
   let storyAssets: PreparedAsset[] | null = null;
-  /** Proof style OR marketing URL site-captures: pages + verbatim feature quotes photographed by ExplainerCapture. */
-  const captureSources = cleanProofSources(input.sources);
+  /** Proof style, marketing URL site-captures, or auto-selected verified research sources photographed by ExplainerCapture. */
+  let captureSources = cleanProofSources(input.sources);
   const proof = input.style === 'proof' ? captureSources : null;
   let proofDocs: ProofDoc[] | null = null;
 
@@ -628,7 +628,17 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
   });
   if (research.verdict === 'reject') throw new PipelineError('rejected', `Topic rejected by the research agent: ${research.rejectReason}`, false);
 
-  // 2. Draft
+  // 2. Draft — auto-select 1–2 top verified web sources from research so every explainer gets real proof cards + highlights.
+  if (!story && !captureSources.length && !resumed) {
+    captureSources = await context.step('auto-proof-sources', async () => {
+      try {
+        const r = await getJson<Research>(research.key);
+        return autoProofSourcesFromResearch(r, 2);
+      } catch {
+        return [] as ProofSourceInput[];
+      }
+    });
+  }
   if (captureSources.length) {
     proofDocs = await context.step('proof-shots', async () => {
       await emit('researching', `Preparing ${captureSources.length} source${captureSources.length === 1 ? '' : 's'}: photographing the pages and the sentences to highlight`);
@@ -706,12 +716,12 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
             ].join('\n');
           }).join('\n');
           return [
-            'LIVE WEBSITE SCREENSHOTS AVAILABLE:',
-            'You have real photographed screenshots of the product website ready in "sources" (do NOT write a "sources" array yourself — the pipeline attaches it).',
-            'Mix 1–2 `source` scenes alongside your animated `board` scenes whenever the narration highlights product features or social proof:',
-            '- `source` scene schema: { "id": "site-proof", "kind": "source", "narration": "...", "cards": [{ "source": "<exact id string below>", "quote": "<exact quote below or omit for top-of-page hero>", "at": "<cue>", "highlight": "<cue>" }] }',
-            '- IMPORTANT: "source" MUST be the exact string id from the list below (NEVER a number). Copy "quote" character for character from the list below (or omit "quote" to show the hero top of the page). Place the "highlight" cue right before the spoken words that mention that feature so the screenshot zooms in and highlights it.',
-            'Available site screenshots:',
+            'VERIFIED SOURCE PROOF CARDS AVAILABLE:',
+            'You have real photographed web-page proof cards ready in "sources" (do NOT write a "sources" array yourself — the pipeline attaches it).',
+            'Include 1–2 `source` scenes alongside your animated `board` scenes at the exact moments the narration cites real-world evidence, incidents, benchmarks, or product features:',
+            '- `source` scene schema: { "id": "source-proof", "kind": "source", "narration": "...", "cards": [{ "source": "<exact id string below>", "quote": "<exact quote below or omit for top-of-page hero>", "at": "<cue>", "highlight": "<cue>" }] }',
+            '- IMPORTANT: "source" MUST be the exact string id from the list below (NEVER a number). Copy "quote" character for character from the list below (or omit "quote" to show the top of the page). Place the "highlight" cue right before the spoken words that state that proof so the card tilts in and sweeps the yellow highlighter across it.',
+            'Available verified sources:',
             list,
           ].join('\n');
         })() : '',
