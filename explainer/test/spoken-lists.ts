@@ -1,6 +1,6 @@
 /** Spoken-list detection and the validator check built on it. Run: npx tsx explainer/test/spoken-lists.ts */
 import { parseNarration } from '../engine/narration';
-import { findSpokenLists } from '../engine/spoken-lists';
+import { findSpokenLists, screenWords } from '../engine/spoken-lists';
 import { validate } from '../engine/validate';
 let fails = 0;
 const ok = (c: unknown, l: string, x = '') => { console.log(`${c ? '✔' : '✖'} ${l}${x ? ` — ${x}` : ''}`); if (!c) fails++; };
@@ -36,5 +36,33 @@ const cleared = spec(text + ' Next {d} something else entirely arrives on the bo
 ok(flagged(cleared).length === 0, 'cleared right after it was said: not flagged');
 const late = spec(text + ' Then we wait a very long while before anything else happens on the board here at all, and then finally {d} we draw them.', [node('n1', 'Requirements', 2), node('n2', 'User stories', 6), node('n3', 'Acceptance criteria', 10)], [{ at: 'a', do: 'show', targets: ['n1'] }, { at: 'd', do: 'show', targets: ['n2', 'n3'] }]);
 ok(flagged(late).length === 1, 'shown long after it was said: flagged');
+
+const mldsaWords = screenWords({ label: 'ML-DSA-65' });
+ok(['mldsa', 'mldsa65', 'ml', 'dsa', '65'].every((k) => mldsaWords.has(k)), 'screenWords expands ML-DSA-65 with collapsed acronym and alpha prefix', JSON.stringify([...mldsaWords]));
+const mldsaSpec = {
+  id: 't-mldsa',
+  title: 'Test MLDSA',
+  format: '9:16',
+  voice: { provider: 'none' },
+  scenes: [{
+    id: 'fix-attest',
+    kind: 'board',
+    heading: 'v2: signed attestation',
+    narration: '{proof} Proof verification moves to FIPS two oh four {mldsa} M-L-D-S-A sixty-five signatures pinned under a well-known registry.',
+    elements: [
+      { id: 'server', type: 'node', icon: 'lucide:server', label: 'Platform', at: [3, 2] },
+      { id: 'mldsa', type: 'node', icon: 'lucide:shield-check', label: 'ML-DSA-65', sub: 'FIPS 204', at: [3, 5] },
+      { id: 'registry', type: 'node', icon: 'lucide:database', label: 'Registry', at: [3, 8] },
+      { id: 'a1', type: 'arrow', from: 'server', to: 'mldsa' },
+      { id: 'a2', type: 'arrow', from: 'mldsa', to: 'registry' },
+    ],
+    steps: [
+      { at: 'proof', do: 'show', targets: ['server', 'mldsa', 'registry', 'a1', 'a2'] },
+      { at: 'mldsa', do: 'flow', path: ['a1', 'a2'], label: 'sig', count: 2 },
+    ],
+  }],
+};
+const mldsaVal = validate(mldsaSpec, {});
+ok(!mldsaVal.errors.some((e) => e.code === 'NAME_UNSEEN'), 'spoken M-L-D-S-A matches ML-DSA-65 box with zero NAME_UNSEEN errors', JSON.stringify(mldsaVal.errors.filter((e) => e.code === 'NAME_UNSEEN')));
 console.log(fails ? `\n✖ ${fails} failed` : '\n✔ spoken-list checks passed');
 process.exit(fails ? 1 : 0);

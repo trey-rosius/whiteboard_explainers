@@ -71,12 +71,23 @@ function listIn(tokens: Token[], from: number, to: number): SpokenList | null {
   return items.every((it) => it.keywords.length) ? { items } : null;
 }
 
-/** Every word shown by an element's text, as stems. */
+/** Every word shown by an element's text, as stems (including collapsed hyphenated acronyms and alpha prefixes like ML-DSA-65 -> mldsa, mldsa65). */
 export function screenWords(spec: any): Set<string> {
   const out: string[] = [];
   const add = (v: unknown) => {
-    if (typeof v === 'string') out.push(...v.split(/[\s\-–/·,:&()→]+/));
-    else if (Array.isArray(v)) v.forEach(add);
+    if (typeof v === 'string') {
+      for (const chunk of v.split(/[\s·,:&()→]+/)) {
+        if (!chunk) continue;
+        const parts = chunk.split(/[\-–/]+/).filter(Boolean);
+        out.push(...parts);
+        if (parts.length > 1) {
+          out.push(parts.join(''));
+          let end = parts.length;
+          while (end > 1 && /^\d+$/.test(parts[end - 1])) end--;
+          if (end < parts.length && end > 1) out.push(parts.slice(0, end).join(''));
+        }
+      }
+    } else if (Array.isArray(v)) v.forEach(add);
   };
   for (const key of ['label', 'sub', 'text', 'title', 'items', 'rows', 'columns', 'lines', 'code']) add(spec?.[key]);
   if (Array.isArray(spec?.bars)) spec.bars.forEach((b: any) => add(b.label));

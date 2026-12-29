@@ -45,7 +45,7 @@ import { autoTheme, isThemeName, NON_TECH_THEMES, THEME_META, type ThemeChoice, 
 import { resolveIcon } from '../node/icons';
 import { synthesize, ttsHash } from '../node/tts';
 import { capTitleNarration } from '../engine/title';
-import { degradedResearch, researchPrompt, runResearch, type Research } from './research';
+import { degradedResearch, isSearchGapRejection, researchPrompt, runResearch, type Research } from './research';
 import { assetBrief, materialBrief, musicMeanDb, musicVolume, prepareAsset, type PreparedAsset, type StoryAssetInput, type StoryMaterial, type StoryPurpose } from './story-assets';
 import { storyKindBrief, type StoryKind } from './story-kinds';
 import SKILL from '../SKILL.md';
@@ -606,10 +606,22 @@ async function run(input: PipelineInput, context: Ctx, ep: string, prefix: strin
     try {
       r = await runResearch(input.topic, notesWithLevel(input.brief), {
         bedrock, model: RESEARCH_JUDGE_MODEL, tavilyKey: process.env.TAVILY_API_KEY,
+        seedSources: captureSources,
         emit: (detail) => emit('researching', detail),
       });
     } catch (e: any) {
       r = degradedResearch(input.topic, `research unavailable: ${String(e?.message ?? e).slice(0, 160)}`);
+    }
+    if (
+      r.verdict === 'reject' &&
+      isSearchGapRejection(r.rejectReason) &&
+      (Boolean(input.script) || (r.stats.provider.startsWith('free') && r.sources.length === 0))
+    ) {
+      const prevStats = r.stats;
+      r = {
+        ...degradedResearch(input.topic, 'web search returned no verified hits; proceeding with creator script/sources'),
+        stats: prevStats,
+      };
     }
     const key = await putJson(`${prefix}/research.json`, r);
     const summary = {

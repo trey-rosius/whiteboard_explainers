@@ -116,7 +116,7 @@ if (!sandboxMode) {
   const pipelineAlias = new lambda.Alias(blocksStack, 'ExplainerPipelineProd', { aliasName: 'prod', version: pipelineFn.currentVersion });
 
   bucket.grantReadWrite(pipelineFn);
-  pipelineFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream'], resources: ['*'] }));
+  pipelineFn.addToRolePolicy(new iam.PolicyStatement({ actions: ['bedrock:InvokeModel', 'bedrock:InvokeModelWithResponseStream', 'bedrock:InvokeTool'], resources: ['*'] }));
   pipelineFn.addToRolePolicy(new iam.PolicyStatement({
     actions: ['ssm:GetParameters', 'ssm:GetParameter'],
     resources: [`arn:aws:ssm:${cdk.Stack.of(blocksStack).region}:${account}:parameter/video-explainer/*`],

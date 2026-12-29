@@ -1095,7 +1095,7 @@ export const explainer = new ApiNamespace(scope, 'explainer', (context) => locke
     if (!job) throw userError('This video does not exist.');
     if (job.retriedAs) return { jobId: job.retriedAs, reused: true };
     if (job.state !== 'failed' && job.state !== 'cancelled') throw userError('Only failed or cancelled videos can be retried.');
-    if (job.errorKind === 'rejected') throw userError('This topic was rejected by the research agent — rephrase it and start a new video.');
+    if (job.errorKind === 'rejected' && !job.script && !job.sources?.length) throw userError('This topic was rejected by the research agent — rephrase it and start a new video.');
     const [fresh] = await createJobs(ownerOf(job), [{
       topic: job.topic, brief: job.brief, minutes: job.minutes, format: job.format, theme: job.theme, captions: job.captions, level: job.level, voiceId: job.voiceId,
       requestId: `retry:${job.jobId}${job.retryRound ? `:${job.retryRound}` : ''}`, retryOf: job.jobId, batchId: job.batchId, narration: job.narration, resumeFrom: job.narration ? job.jobId : undefined,
